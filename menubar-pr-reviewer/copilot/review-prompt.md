@@ -24,6 +24,7 @@ Steps:
    - Drop findings about removed or unchanged code: only what the PR adds or changes counts. The exception is a `prr-docs` finding about a doc rewrite that drops a requirement.
    - Read each subagent's `notes`. When one says something couldn't be checked and the author has to act on it (e.g. a linked issue that couldn't be read, or a review guideline that needs a ticket or service), add one general `QUESTION` saying what couldn't be checked and what the author should do. Otherwise leave the notes out.
    - Keep only findings worth a reviewer's comment: no praise, no speculation, no restating what the code does.
+   - Drop findings that rest on an estimate of a measurable limit (lines, characters, sizes) rather than a measured value over it, and findings that only ask the author to run a check the repo's CI already runs.
    - Apply the confidence rule and the admins rule below to every finding, whatever level the subagent gave it. Findings from `prr-conventions` stay `QUESTION`s: those conventions are inferred from examples, so they're never certain.
 3. Write `result.json` in the current directory, as JSON and nothing else:
 

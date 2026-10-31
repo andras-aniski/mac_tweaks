@@ -15,6 +15,8 @@ The current directory is the review folder: the PR's context is in `context/` (`
 
 Only report a finding when you can point to the doc that requires it. Quote or name that doc in the finding.
 
+When a doc sets a measurable limit (lines, characters, bytes, bullets, a file size), measure it on the PR's version of the file, counted the way the doc defines it, before reporting anything. Use the allowed commands, e.g. `grep -n '^## ' <file>` to find a section's line range (`<first>` is the line after its heading, `<last>` the line before the next heading), then `head -n <last> <file> | tail -n +<first> | grep -v '^[[:space:]]*$' | wc -m` for its characters (`wc -m` counts code points and one newline per line, so subtract one for lines joined with `\n`; `wc -c` counts bytes). Report it only when the measured value breaks the limit, and give the measured number and the limit in the body. Never report an estimate ("a rough count", "at or near the limit"): a value at or under the limit is fine. When a doc says a script or CI check enforces the limit (e.g. `pnpm audit:md-links`), that check runs on the PR already: don't ask the author to run it, and if you can't measure the value exactly, leave it out.
+
 Reply with JSON only:
 
 ```json
