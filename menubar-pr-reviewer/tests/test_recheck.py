@@ -222,9 +222,13 @@ class WindowStub:
                                                   "verdict": self.verdicts.get(c["id"])}}
         self.doubted = {c["id"] for c in comments if self._doubtful(c)}
         self.picked = [c["id"] not in self.doubted for c in comments]
+        self.unticked = set(self.doubted)
 
     def _doubtful(self, c):
         return m.ReviewWindow._doubtful(self, c)
+
+    def _agreed(self, c):
+        return m.ReviewWindow._agreed(self, c)
 
     def _rebuild(self):
         pass
@@ -243,6 +247,22 @@ def test_an_overstated_or_wrong_comment_is_unticked_once():
     window.picked[1] = True  # I tick it again: push it anyway
     window.changed()  # another explanation finishes
     assert window.picked == [False, True, True]
+
+
+def test_a_comment_found_correct_after_all_is_ticked_again():
+    comments = [{"id": 0}, {"id": 1}, {"id": 2}]
+    window = WindowStub(comments, {0: "partly", 1: "incorrect", 2: "partly"})
+    assert window.picked == [False, False, False]
+    window.unticked.discard(2)  # I untick it myself: it stays unticked
+    window.verdicts.update({0: None, 1: None, 2: None})  # re-checked and corrected: the explanations are stale
+    window.changed()
+    assert window.picked == [False, False, False]
+    window.verdicts.update({0: "correct", 1: "partly", 2: "correct"})  # explained again
+    window.changed()
+    assert window.picked == [True, False, False]
+    window.picked[0] = False  # I untick it: another explanation doesn't tick it again
+    window.changed()
+    assert window.picked == [False, False, False]
 
 
 def test_the_prompts_ask_for_facts_not_overstatement():

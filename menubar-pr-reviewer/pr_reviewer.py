@@ -659,6 +659,7 @@ class ReviewWindow:
         # wrong; the summary, as the review's text, only if ticked
         self.doubted = {c["id"] for c in fresh if self._doubtful(c)}  # those, as last seen
         self.picked = [c["id"] not in self.doubted for c in fresh]
+        self.unticked = set(self.doubted)  # those unticked for it, until I tick or untick them myself
         self.summary_new = summary_new
         self.summary_pushable = bool(self.summary) and summary_new and bool(actions.get("push"))
         self.summary_picked = False
@@ -996,13 +997,23 @@ class ReviewWindow:
         info = self.actions["explanation"](c)
         return info["status"] == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
 
+    def _agreed(self, c):
+        """Claude's current explanation of the comment finds it correct."""
+        info = self.actions["explanation"](c)
+        return info["status"] == "done" and not info["stale"] and info["verdict"] == "correct"
+
     def explanation_changed(self):
         """An explanation of this review started, finished or failed. One that now finds its comment overstated or
-        wrong unticks it, once: tick it again to push it anyway."""
+        wrong unticks it, once: tick it again to push it anyway. One that finds it correct after all, e.g. once a
+        re-check corrected it, ticks it again, unless I ticked or unticked it myself meanwhile."""
         for i, c in enumerate(self.comments):
             doubtful = self._doubtful(c)
             if doubtful and c["id"] not in self.doubted:
                 self.picked[i] = False
+                self.unticked.add(c["id"])
+            elif c["id"] in self.unticked and self._agreed(c):
+                self.picked[i] = True
+                self.unticked.discard(c["id"])
             (self.doubted.add if doubtful else self.doubted.discard)(c["id"])
         self._rebuild()  # the links' titles, the marks and the ticks
         if self.pane is not None:
@@ -1299,6 +1310,7 @@ class ReviewWindow:
             self.summary_picked = bool(self.summary_box.state())
         else:
             self.picked[index] = bool(self.boxes[index].state())
+            self.unticked.discard(self.comments[index]["id"])
         self._update_push()
 
     def _picked(self):
