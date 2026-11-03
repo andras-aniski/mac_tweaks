@@ -1,6 +1,7 @@
 """Reading Copilot's result and credits, and what gets posted to GitHub."""
 import http.client
 import json
+import subprocess
 
 import pytest
 
@@ -57,6 +58,18 @@ def test_read_result_validates_and_orders_by_level(tmp_path):
     assert result["summary"] == "S"
     assert [(c["severity"], c["path"], c["line"]) for c in result["comments"]] == [
         ("MUST-FIX", "x.ts", None), ("QUESTION", None, None), ("NITPICK", "x.ts", 2)]
+
+
+def test_edits_are_kept_in_the_result(tmp_path):
+    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [comment(body="Copilot's.")]}))
+    result = cr.read_result(str(tmp_path))
+    assert not result["summary_edited"] and not result["comments"][0]["edited"]
+    result["comments"][0].update(severity="NITPICK", title="Mine", body="My words.", edited=True)
+    result.update(summary="My summary.", summary_edited=True)
+    cr.save_result(str(tmp_path), result)
+    again = cr.read_result(str(tmp_path))
+    assert again == result
+    assert cr.comment_text(again["comments"][0]) == "**[NITPICK]** Mine\n\nMy words."
 
 
 def test_read_result_explains_a_missing_result(tmp_path):
@@ -416,3 +429,39 @@ def test_a_review_is_not_posted_again_when_its_response_is_lost(monkeypatch):
     with pytest.raises(http.client.RemoteDisconnected):
         cr.api("POST", "/repos/acme/web/pulls/1/reviews", "token", {"event": "COMMENT"})
     assert sent == ["POST"]
+
+
+def test_diff_excerpt_shows_the_hunk_around_the_line():
+    assert cr.diff_excerpt(DIFF, "src/a.ts", 11) == [
+        (" ", 10, "keep"), ("-", None, "old"), ("+", 11, "new1"), ("+", 12, "new2"), (" ", 13, "tail")]
+    assert cr.diff_excerpt(DIFF, "src/a.ts", 12, before=1, after=0) == [("+", 11, "new1"), ("+", 12, "new2")]
+    assert cr.diff_excerpt(DIFF, "src/a.ts", 20) is None  # not in the diff
+    assert cr.diff_excerpt(DIFF, "other.ts", 11) is None
+
+
+def test_diff_excerpt_reads_deleted_lines_that_look_like_headers():
+    """A deleted SQL comment "-- x" is "--- x" in the diff, and an added "++ y" is "+++ y": still rows of the hunk."""
+    diff = ("diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n"
+            "--- x\n+++ y\n\\ No newline at end of file\n mid\n")
+    assert cr.diff_excerpt(diff, "q.sql", 1) == [("-", None, "-- x"), ("+", 1, "++ y"), (" ", 2, "mid")]
+    assert cr.diff_excerpt(diff, "y", 1) is None
+
+
+def test_code_excerpts_reads_lines_outside_the_diff_from_the_clone(tmp_path):
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / "src").mkdir()
+    (clone / "src" / "a.ts").write_text("".join(f"line {n}\n" for n in range(1, 31)))
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "init", "-q"], cwd=clone, check=True)
+    subprocess.run(["git", "add", "."], cwd=clone, check=True)
+    subprocess.run(git + ["commit", "-qm", "c"], cwd=clone, check=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+    workdir = tmp_path / "review"
+    (workdir / "context").mkdir(parents=True)
+    (workdir / "context" / "diff.patch").write_text(DIFF)
+    code = cr.code_excerpts(str(workdir), str(clone), head, [
+        comment(line=11), comment(line=25), comment(path="nope.ts", line=3), comment(line=None), comment(path=None)])
+    assert code[("src/a.ts", 11)][2] == ("+", 11, "new1")  # from the diff
+    assert code[("src/a.ts", 25)] == [(" ", n, f"line {n}") for n in range(21, 29)]  # from the file at head
+    assert set(code) == {("src/a.ts", 11), ("src/a.ts", 25)}

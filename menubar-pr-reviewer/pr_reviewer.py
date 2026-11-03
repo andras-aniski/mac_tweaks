@@ -33,6 +33,7 @@ from AppKit import (
     NSBezelStyleRounded,
     NSBezelBorder,
     NSBezierPath,
+    NSBeep,
     NSButton,
     NSColor,
     NSControlSizeSmall,
@@ -47,16 +48,27 @@ from AppKit import (
     NSLineBreakByTruncatingHead,
     NSLineBreakByTruncatingTail,
     NSMenu,
+    NSMaxXEdge,
+    NSMaxYEdge,
     NSMenuItem,
+    NSMinXEdge,
+    NSMinYEdge,
     NSMutableAttributedString,
     NSMutableParagraphStyle,
     NSParagraphStyleAttributeName,
+    NSPopUpButton,
     NSPasteboard,
     NSPasteboardTypeString,
     NSScrollView,
     NSTextAlignmentCenter,
     NSTextAlignmentRight,
     NSTextAttachment,
+    NSTextBlock,
+    NSTextBlockAbsoluteValueType,
+    NSTextBlockMargin,
+    NSTextBlockPadding,
+    NSTextBlockPercentageValueType,
+    NSTextBlockWidth,
     NSTextTab,
     NSTextField,
     NSTextView,
@@ -454,6 +466,34 @@ class RichText:
                     self.add(token)
         return self
 
+    def excerpt(self, rows, line):
+        """The code a comment is about, as GitHub shows it: rows from copilot_review.diff_excerpt, added ones green,
+        deleted ones red, with the new version's line numbers, and the commented line stressed."""
+        font = NSFont.monospacedSystemFontOfSize_weight_(11, 0)
+        stressed = NSFont.monospacedSystemFontOfSize_weight_(11, NSFontWeightSemibold)
+        char = NSAttributedString.alloc().initWithString_attributes_("0", {NSFontAttributeName: font}).size().width
+        digits = max(len(str(n)) for _, n, _ in rows if n) if any(n for _, n, _ in rows) else 1
+        tints = {"+": NSColor.systemGreenColor(), "-": NSColor.systemRedColor(), " ": NSColor.labelColor()}
+        for i, (kind, n, text) in enumerate(rows):
+            here = n == line and kind != "-"
+            block = NSTextBlock.alloc().init()
+            block.setValue_type_forDimension_(100, NSTextBlockPercentageValueType, NSTextBlockWidth)
+            block.setBackgroundColor_(tints[kind].colorWithAlphaComponent_(
+                (0.32 if kind != " " else 0.14) if here else (0.14 if kind != " " else 0.04)))
+            for edge in (NSMinXEdge, NSMaxXEdge):
+                block.setWidth_type_forLayer_edge_(6, NSTextBlockAbsoluteValueType, NSTextBlockPadding, edge)
+            if i == 0:
+                block.setWidth_type_forLayer_edge_(6, NSTextBlockAbsoluteValueType, NSTextBlockMargin, NSMinYEdge)
+            if i == len(rows) - 1:
+                block.setWidth_type_forLayer_edge_(8, NSTextBlockAbsoluteValueType, NSTextBlockMargin, NSMaxYEdge)
+            style = NSMutableParagraphStyle.alloc().init()
+            style.setTextBlocks_([block])
+            gutter = f'{n if n else "":>{digits}} {kind} '
+            style.setHeadIndent_(char * len(gutter))  # a wrapped line goes on after the gutter
+            self.add(gutter, stressed if here else font, None if here else NSColor.secondaryLabelColor(), style)
+            self.add(text.expandtabs(4) + "\n", stressed if here else font, style=style)
+        return self
+
 
 def text_block(text, x, y, width):
     """A read-only, selectable text view sized to its text."""
@@ -472,18 +512,31 @@ def text_block(text, x, y, width):
 class ReviewWindow:
     """The comments a Copilot review is about to push, each with a checkbox, and the AI credits it used.
 
+    Each comment, and the summary when it can be pushed, has an Edit link: it turns into fields with the Markdown,
+    and Save keeps the change in the result.
+
     actions: {"push": fn(comments, summary or None) or None (no Push button), "approve": fn, "discard": fn,
-              "open": fn, "session": fn or None}
+              "open": fn, "session": fn or None, "save": fn(result), after an edit}
+    code: {(path, line): rows}, the code each comment is about, from copilot_review.code_excerpts
     """
 
     WIDTH, HEIGHT = 760, 600
     SOURCES = {"acceptance": "Acceptance criteria", "docs": "Docs alignment", "code": "Technical correctness",
                "tests": "Test coverage", "simplicity": "Simplicity", "conventions": "Repo conventions"}
 
-    def __init__(self, key, pr, result, fresh, skipped, inline, aic, actions, stale=False, summary_new=True):
+    def __init__(self, key, pr, result, fresh, skipped, inline, aic, actions, stale=False, summary_new=True,
+                 code=None):
         self.targets = []  # the buttons' targets: NSButton doesn't retain them
+        self.row_targets = []  # the same for the buttons in the rows, which are made again on each change
         self.actions = actions
+        self.result = result
+        # fresh is a part of result["comments"], the same dicts: an edit changes both
         self.comments, self.summary = fresh, result["summary"]
+        self.skipped, self.inline, self.aic = skipped, inline, aic
+        self.code = code or {}
+        self.editing = {}  # what's being edited, by index (None: the summary): its draft {"severity", "title", "body"}
+        self.editors = {}  # the same, the fields of the drafts on screen
+        self.focus = False  # the index whose editor gets the keyboard once it's shown
         # what Push posts: every comment, ticked to start with; the summary, as the review's text, only if ticked
         self.picked = [True] * len(fresh)
         self.summary_new = summary_new
@@ -503,14 +556,7 @@ class ReviewWindow:
         w, h = self.WIDTH, self.HEIGHT
 
         # the PR's title, and a link to it on GitHub at the end of the line
-        link = self._button("Open on GitHub ↗", "open")
-        link.setBordered_(False)
-        link.setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_("Open on GitHub ↗", {
-            NSFontAttributeName: NSFont.systemFontOfSize_(13),
-            NSForegroundColorAttributeName: NSColor.linkColor(),
-        }))
-        link.setRefusesFirstResponder_(True)  # no focus ring on it when the window opens
-        link.sizeToFit()
+        link = self._link("Open on GitHub ↗", partial(self._fire, "open"), self.targets)
         link_w = link.frame().size.width
         link.setFrameOrigin_(NSMakePoint(w - 20 - link_w, h - 38))
         link.setAutoresizingMask_(NSViewMinYMargin)
@@ -533,7 +579,8 @@ class ReviewWindow:
         scroll.setHasVerticalScroller_(True)
         scroll.setBorderType_(NSBezelBorder)
         scroll.setAutoresizingMask_(NSViewHeightSizable)
-        scroll.setDocumentView_(self._rows(scroll.contentSize().width, skipped, inline, aic))
+        self.scroll = scroll
+        scroll.setDocumentView_(self._rows())
         view.addSubview_(scroll)
 
         self.right = []  # right to left: Push, Approve, Close; laid out again when Push's title changes
@@ -563,18 +610,86 @@ class ReviewWindow:
             view.addSubview_(button)
             x += button.frame().size.width + 8
 
-    def _rows(self, width, skipped, inline, aic):
+    def _rows(self):
         """The summary, one row per comment with its checkbox, and the AI credits."""
+        width = self.scroll.contentSize().width
         doc = stats_view.FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, width, 100))
         pad, indent = 12, 34
         y = pad
         secondary = NSColor.secondaryLabelColor()
+        skipped, inline, aic = self.skipped, self.inline, self.aic
+        self.row_targets, self.editors = [], {}
+        editable = bool(self.actions.get("push"))
 
-        def block(text, x):
+        def block(text, x, right=0):
             nonlocal y
-            view = text_block(text.text, x, y, width - x - pad)
+            view = text_block(text.text, x, y, width - x - pad - right)
             doc.addSubview_(view)
             y += view.frame().size.height
+
+        def edit_link(index):
+            """Edit, at the end of the row's first line; returns the room it takes."""
+            if not editable:
+                return 0
+            link = self._link("Edit", partial(AppHelper.callAfter, self._edit, index), self.row_targets)
+            link_w = link.frame().size.width
+            link.setFrameOrigin_(NSMakePoint(width - pad - link_w, y - 1))
+            doc.addSubview_(link)
+            return link_w + 8
+
+        def editor(index, heading):
+            """The draft's fields: the level and the title for a comment, then the Markdown, then Cancel and Save."""
+            nonlocal y
+            draft, fields, x = self.editing[index], {}, indent
+            w = width - x - pad
+            if index is not None:
+                level = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(x - 3, y - 2, 130, 25), False)
+                level.addItemsWithTitles_(copilot_review.SEVERITIES)
+                level.selectItemWithTitle_(draft["severity"])
+                title = NSTextField.textFieldWithString_(draft["title"])
+                title.setPlaceholderString_("Title")
+                title.setFrame_(NSMakeRect(x + 134, y, w - 134, 22))
+                doc.addSubview_(level)
+                doc.addSubview_(title)
+                fields.update(severity=level, title=title)
+                y += 28
+            block(heading, x)
+            y += 4
+            measure = text_block(RichText().add(draft["body"] + "\n").text, 0, 0, w - 24).frame().size.height
+            box = NSScrollView.alloc().initWithFrame_(NSMakeRect(x, y, w, min(max(measure + 16, 96), 360)))
+            box.setHasVerticalScroller_(True)
+            box.setBorderType_(NSBezelBorder)
+            size = box.contentSize()
+            body = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, size.width, size.height))
+            body.setRichText_(False)  # Markdown, as it's posted
+            body.setAllowsUndo_(True)
+            body.setFont_(RichText().body)
+            body.setTextContainerInset_(NSMakeSize(4, 6))
+            body.setAutoresizingMask_(NSViewWidthSizable)
+            # the user's text replacements and smart quotes would break code and Markdown
+            body.setAutomaticQuoteSubstitutionEnabled_(False)
+            body.setAutomaticDashSubstitutionEnabled_(False)
+            body.setAutomaticTextReplacementEnabled_(False)
+            body.setAutomaticSpellingCorrectionEnabled_(False)
+            body.setString_(draft["body"])
+            box.setDocumentView_(body)
+            doc.addSubview_(box)
+            fields["body"] = body
+            y += box.frame().size.height + 8
+            right = width - pad
+            for title, action in (("Save", self._save), ("Cancel", self._cancel)):
+                target = ButtonTarget.alloc().init()
+                target.callback = partial(AppHelper.callAfter, action, index)
+                self.row_targets.append(target)
+                button = NSButton.buttonWithTitle_target_action_(title, target, "fire:")
+                button.setBezelStyle_(NSBezelStyleRounded)
+                button.sizeToFit()
+                right -= button.frame().size.width
+                button.setFrameOrigin_(NSMakePoint(right, y))
+                doc.addSubview_(button)
+                right -= 8
+            y += 32
+            self.editors[index] = fields
 
         def checkbox(index, ticked=True):
             target = ButtonTarget.alloc().init()
@@ -592,10 +707,15 @@ class ReviewWindow:
         self.boxes = {}
         if self.summary:
             if self.summary_pushable:
-                checkbox(None, ticked=False)
-                block(RichText().add("Summary", RichText().bold)
-                      .add("  ·  posted as the review's text\n", RichText().small, secondary)
-                      .markdown(self.summary), indent)
+                checkbox(None, ticked=self.summary_picked)
+                heading = RichText().add("Summary", RichText().bold).add(
+                    "  ·  posted as the review's text" + ("  ·  edited" if self.result.get("summary_edited") else ""),
+                    RichText().small, secondary)
+                if None in self.editing:
+                    editor(None, heading)
+                else:
+                    right = edit_link(None)
+                    block(heading.add("\n").markdown(self.summary), indent, right)
             else:
                 note = "" if self.summary_new else "  ·  already on the PR"
                 block(RichText().add("Summary", RichText().bold).add(note + "\n", RichText().small, secondary)
@@ -607,17 +727,27 @@ class ReviewWindow:
               .add("" if self.comments else "None: there is nothing to push.\n", None, secondary), pad)
         for i, c in enumerate(self.comments):
             y += 12
-            checkbox(i)
-            text = RichText()
-            text.add(f'[{c["severity"]}]', text.bold, color(SEVERITY_COLORS[c["severity"]]))
-            text.add(f' {c["title"]}\n' if c["title"] else "\n", text.bold)
+            checkbox(i, self.picked[i])
             where = [c["path"] + (f':{c["line"]}' if c["line"] else "") if c["path"] else "General comment"]
             if c.get("source"):
                 where.append(self.SOURCES.get(c["source"], c["source"]))
-            if c["path"] and c not in inline:
+            if c["path"] and not any(c is d for d in inline):
                 where.append("goes in the review's text: the line isn't in the diff")
+            if c.get("edited"):
+                where.append("edited")
+            code = self.code.get((c["path"], c["line"]))
+            if i in self.editing:
+                heading = RichText().add("  ·  ".join(where), RichText().small, secondary)
+                editor(i, heading.add("\n").excerpt(code, c["line"]) if code else heading)
+                continue
+            right = edit_link(i)
+            text = RichText()
+            text.add(f'[{c["severity"]}]', text.bold, color(SEVERITY_COLORS[c["severity"]]))
+            text.add(f' {c["title"]}\n' if c["title"] else "\n", text.bold)
             text.add("  ·  ".join(where) + "\n", text.small, secondary)
-            block(text.markdown(c["body"]), indent)
+            if code:
+                text.excerpt(code, c["line"])
+            block(text.markdown(c["body"]), indent, right)
 
         y += 18
         table = NSMutableParagraphStyle.alloc().init()  # the AI credits, in a column
@@ -631,6 +761,64 @@ class ReviewWindow:
         block(credits, pad)
         doc.setFrameSize_(NSMakeSize(width, y + pad))
         return doc
+
+    def _edit(self, index):
+        if index is None:
+            self.editing[None] = {"body": self.summary}
+        else:
+            c = self.comments[index]
+            self.editing[index] = {"severity": c["severity"], "title": c["title"], "body": c["body"]}
+        self.focus = index
+        self._rebuild()
+
+    def _cancel(self, index):
+        self._sync()
+        self.editing.pop(index, None)
+        self._rebuild()
+
+    def _save(self, index):
+        """Keep the draft, unless its text is empty."""
+        self._sync()
+        draft = self.editing[index]
+        body = draft["body"].strip()
+        if not body:
+            NSBeep()
+            return
+        if index is None:
+            if body != self.summary:
+                self.summary = self.result["summary"] = body
+                self.result["summary_edited"] = True
+        else:
+            c = self.comments[index]
+            new = {"severity": draft["severity"], "title": draft["title"].strip(), "body": body}
+            if any(c[k] != v for k, v in new.items()):
+                c.update(new, edited=True)
+        del self.editing[index]
+        self.actions["save"](self.result)
+        self._rebuild()
+
+    def _sync(self):
+        """The drafts from their fields, before the rows are made again."""
+        for index, fields in self.editors.items():
+            draft = self.editing.get(index)
+            if draft is None:
+                continue
+            draft["body"] = fields["body"].string()
+            if "severity" in fields:
+                draft["severity"] = fields["severity"].titleOfSelectedItem()
+                draft["title"] = fields["title"].stringValue()
+
+    def _rebuild(self):
+        """The rows again, after an edit started or ended, where they were scrolled to."""
+        self._sync()
+        origin = self.scroll.contentView().bounds().origin
+        doc = self._rows()
+        self.scroll.setDocumentView_(doc)
+        doc.scrollPoint_(origin)
+        self._update_push()
+        if self.focus is not False and self.focus in self.editors:
+            self.window.makeFirstResponder_(self.editors[self.focus]["body"])
+        self.focus = False
 
     def _toggle(self, index):
         if index is None:
@@ -651,7 +839,7 @@ class ReviewWindow:
         else:
             title = "Push the summary" if self.summary_picked else "Push"
         self.push_button.setTitle_(title)
-        self.push_button.setEnabled_(n > 0 or self.summary_picked)
+        self.push_button.setEnabled_((n > 0 or self.summary_picked) and not self.editing)  # save or cancel first
         self._layout_right()
 
     def _layout_right(self):
@@ -661,6 +849,21 @@ class ReviewWindow:
             x -= button.frame().size.width
             button.setFrameOrigin_(NSMakePoint(x, 14))
             x -= 8
+
+    def _link(self, title, callback, targets):
+        """A borderless button that looks like a link."""
+        target = ButtonTarget.alloc().init()
+        target.callback = callback
+        targets.append(target)
+        link = NSButton.buttonWithTitle_target_action_(title, target, "fire:")
+        link.setBordered_(False)
+        link.setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_(title, {
+            NSFontAttributeName: NSFont.systemFontOfSize_(13),
+            NSForegroundColorAttributeName: NSColor.linkColor(),
+        }))
+        link.setRefusesFirstResponder_(True)  # no focus ring on it when the window opens
+        link.sizeToFit()
+        return link
 
     def _button(self, title, action):
         target = ButtonTarget.alloc().init()
@@ -1996,7 +2199,7 @@ class PRReviewerApp(rumps.App):
         if key in self.windows:
             self.windows[key].show()
             return
-        session = self.state["reviews"][key]["session"]
+        session, head = self.state["reviews"][key]["session"], self.state["reviews"][key].get("head")
 
         def worker():
             try:
@@ -2010,7 +2213,10 @@ class PRReviewerApp(rumps.App):
             except Exception as e:
                 AppHelper.callAfter(rumps.alert, f"Can't open the review of {key}", str(e))
                 return
-            AppHelper.callAfter(self._show_review, key, session, result, fresh, skipped, summary)
+            owner, name, _ = copilot_review.split_key(key)
+            code = copilot_review.code_excerpts(review_dir(key), os.path.join(clones_dir(), owner, name),
+                                                head, fresh)
+            AppHelper.callAfter(self._show_review, key, session, result, fresh, skipped, summary, code)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2025,7 +2231,7 @@ class PRReviewerApp(rumps.App):
         if ask:
             self._review_dialog(key)
 
-    def _show_review(self, key, session, result, fresh, skipped, summary):
+    def _show_review(self, key, session, result, fresh, skipped, summary, code=None):
         job = self.state["reviews"].get(key)
         pr = self._tracked().get(key)
         if not job or job["session"] != session or pr is None:
@@ -2042,9 +2248,24 @@ class PRReviewerApp(rumps.App):
             "discard": partial(self._discard_review, key),
             "open": partial(webbrowser.open, pr["url"]),
             "session": partial(subprocess.Popen, ["open", "-e", transcript]) if transcript else None,
-        }, stale=new_commits(pr, job), summary_new=summary is not None)
+            "save": partial(self._save_edits, key, session),
+        }, stale=new_commits(pr, job), summary_new=summary is not None, code=code)
         self.windows[key] = window
         window.show()
+
+    def _save_edits(self, key, session, result):
+        """Keep the comments I edited in the review window, for pushing and for the next time it opens."""
+        job = self.state["reviews"].get(key)
+        if not job or job["session"] != session:
+            return
+        try:
+            copilot_review.save_result(review_dir(key), result)
+        except OSError as e:
+            rumps.alert(f"Couldn't save the edit to the review of {key}", str(e))
+            return
+        job["must_fix"] = sum(1 for c in result["comments"] if c["severity"] == "MUST-FIX")
+        self._save_state()
+        self._render()
 
     def _push_review(self, key, comments, summary):
         window = self.windows.get(key)

@@ -1,4 +1,7 @@
-"""The Approve button of a PR back from Reviewed, e.g. once my comments are resolved."""
+"""The Approve button of a PR back from Reviewed, e.g. once my comments are resolved, and the review window's edits."""
+import json
+import os
+
 import pytest
 
 import pr_reviewer as m
@@ -88,3 +91,20 @@ def test_the_button_follows_the_approval(app):
     app.approving.clear()
     app._render_menu(*app._groups())
     assert app.rows[key(1)].buttons[1].title() == "Approve"
+
+
+def test_an_edit_is_saved_and_counted(app, tmp_path):
+    """Editing a comment in the review window writes it to the result and updates the row's MUST-FIX count."""
+    load(app, make_pr(1))
+    app.state["reviews"][key(1)] = {"status": "done", "session": "s", "started": 0, "comments": 1, "must_fix": 0}
+    workdir = m.review_dir(key(1))
+    os.makedirs(workdir)
+    with open(os.path.join(workdir, "result.json"), "w") as f:
+        json.dump({"summary": "S", "comments": [{"severity": "CONSIDER", "path": None, "body": "b"}]}, f)
+    result = m.copilot_review.read_result(workdir)
+    result["comments"][0].update(severity="MUST-FIX", body="Mine.", edited=True)
+    app._save_edits(key(1), "other session", result)  # a review that's been replaced: nothing happens
+    assert m.copilot_review.read_result(workdir)["comments"][0]["body"] == "b"
+    app._save_edits(key(1), "s", result)
+    assert m.copilot_review.read_result(workdir)["comments"][0]["body"] == "Mine."
+    assert app.state["reviews"][key(1)]["must_fix"] == 1

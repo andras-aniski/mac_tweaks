@@ -244,6 +244,69 @@ def commentable_lines(diff):
     return lines
 
 
+def diff_excerpt(diff, path, line, before=6, after=3):
+    """The rows of the diff around a line of the new version: [(kind, line number or None, text)], kind "+", "-" or
+    " ", line numbers in the new version (None for a deleted line). None if the line isn't in the diff."""
+    current, hunk = None, []
+    old_left = new_left = 0  # the hunk's rows still to come, by its @@ header: a deleted "-- x" reads as "--- x"
+    right = None
+    for row in diff.splitlines() + [""]:  # the sentinel ends the last hunk
+        if old_left > 0 or new_left > 0:
+            kind = row[:1]
+            if kind == "-":
+                hunk.append(("-", None, row[1:]))
+                old_left -= 1
+            elif kind in (" ", "+"):
+                hunk.append((kind, right, row[1:]))
+                right += 1
+                new_left -= 1
+                old_left -= kind == " "
+            elif kind != "\\":  # "\ No newline at end of file" is part of the hunk; anything else ends it
+                old_left = new_left = 0
+            if old_left > 0 or new_left > 0:
+                continue
+            at = next((j for j, (k, n, _) in enumerate(hunk) if n == line and k != "-"), None)
+            if current == path and at is not None:
+                return hunk[max(0, at - before):at + after + 1]
+            hunk = []
+            continue
+        if row.startswith("+++ "):
+            current = row[6:] if row.startswith("+++ b/") else None
+        elif match := re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", row):
+            old_left, right, new_left = int(match.group(1) or 1), int(match.group(2)), int(match.group(3) or 1)
+    return None
+
+
+def file_excerpt(clone, head, path, line, before=4, after=3):
+    """The same rows from the file as it is at head, for a line the diff doesn't show; None if it can't be read."""
+    try:
+        out = subprocess.run(["git", "show", f"{head}:{path}"], cwd=clone, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.decode(errors="replace").splitlines()
+    if out.returncode or not 1 <= line <= len(lines):
+        return None
+    first = max(1, line - before)
+    return [(" ", n, lines[n - 1]) for n in range(first, min(len(lines), line + after) + 1)]
+
+
+def code_excerpts(workdir, clone, head, comments):
+    """{(path, line): rows} for the comments on a line: the code they're about, as diff_excerpt gives it."""
+    try:
+        with open(os.path.join(workdir, "context", "diff.patch")) as f:
+            diff = f.read()
+    except OSError:
+        diff = ""
+    code = {}
+    for c in comments:
+        where = (c["path"], c["line"])
+        if c["path"] and c["line"] and where not in code:
+            rows = diff_excerpt(diff, *where) or (file_excerpt(clone, head, *where) if head else None)
+            if rows:
+                code[where] = rows
+    return code
+
+
 def git(args, cwd=None, token=None):
     cmd, env = ["git"], dict(os.environ, GIT_TERMINAL_PROMPT="0")
     if token:
@@ -378,7 +441,8 @@ def alive(pid):
 
 
 def read_result(workdir):
-    """Copilot's comments: {"summary": str, "comments": [{"path", "line", "body", "source"}]}; raises if missing."""
+    """Copilot's comments: {"summary": str, "summary_edited": bool,
+    "comments": [{"severity", "title", "path", "line", "body", "source", "edited"}]}; raises if missing."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
     try:
@@ -406,9 +470,19 @@ def read_result(workdir):
             "line": line,
             "body": c["body"].strip(),
             "source": str(c.get("source", "")),
+            "edited": c.get("edited") is True,  # by me, in the review window
         })
     comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Copilot's order within a level
-    return {"summary": str(result.get("summary") or ""), "comments": comments}
+    return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
+            "comments": comments}
+
+
+def save_result(workdir, result):
+    """Write the result back as read_result reads it, e.g. once I edited its comments."""
+    path = os.path.join(workdir, "result.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(result, f, indent=2)
+    os.replace(path + ".tmp", path)
 
 
 def severity(value):
