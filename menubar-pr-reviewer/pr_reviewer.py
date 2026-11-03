@@ -1185,7 +1185,10 @@ class ReviewWindow:
         again.setEnabled_(status != "preparing")  # nothing to stop until Claude started
         again.sizeToFit()
         busy = bool(recheck) and recheck["status"] in ("preparing", "running")
-        self.pane["recheck"].setHidden_(not (questioned or busy))
+        gone = not any(c is d for d in self.comments)  # e.g. a re-check dropped it: nothing left to act on
+        if gone and status not in ("preparing", "running"):
+            again.setHidden_(True)
+        self.pane["recheck"].setHidden_(gone or not (questioned or busy))
         self.pane["recheck"].setEnabled_(not busy)
 
     def _recheck_section(self, text, recheck, questioned):
@@ -2978,6 +2981,10 @@ class PRReviewerApp(rumps.App):
         entry = job.setdefault("rechecks", {}).get(cid)
         if entry and entry["status"] in ("preparing", "running"):
             return None
+        window = self.windows.get(key)
+        result = window.result if window else copilot_review.read_result(review_dir(key))
+        if not any(str(c["id"]) == cid for c in result["comments"]):
+            return "Copilot dropped this comment, or it was pushed: it's no longer in the review."
         info = self.explanation(key, session, comment)
         if info["status"] != "done" or info["stale"]:
             return "Explain the comment first: Copilot checks the explanation's concerns."

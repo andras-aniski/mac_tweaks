@@ -115,6 +115,15 @@ def test_a_recheck_that_drops_the_comment(app, review):
     assert month[1] == 2.5 and month[2] == 0  # its credits count, but it isn't a review
 
 
+def test_a_dropped_comment_cant_be_rechecked_again(app, review):
+    comment = comment_of(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "rejected", "reason": "Right."})
+    assert app.recheck(key(1), "s", comment) == "Copilot dropped this comment, or it was pushed: it's no longer in the review."
+    assert len(review) == 1  # no second Copilot run
+    assert app.recheck_info(key(1), "s", "0")["outcome"] == "dropped"
+
+
 def test_a_recheck_that_corrects_the_comment(app, review):
     comment = comment_of(app)
     app.recheck(key(1), "s", comment)
