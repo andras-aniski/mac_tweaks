@@ -41,8 +41,12 @@ AGENT_LABELS = {
     "prr-tests": "Test coverage",
     "prr-simplicity": "Simplicity",
     "prr-conventions": "Repo conventions",
+    "prr-verify": "Verification",
 }
 SUBAGENTS = [name for name in AGENT_LABELS if name != "main"]
+VERIFIER = "prr-verify"  # runs after the others, and signs off their merged findings
+CHECKERS = [name for name in SUBAGENTS if name != VERIFIER]  # check the PR in parallel; the comments' sources
+VERDICTS = ["confirmed", "corrected", "question"]  # the verifier's, on the comments it signed off
 # Copilot only reads and reports: the app posts the comments, after you've seen them. The PR's description and
 # comments are written by others, so it gets an allowlist rather than --allow-all-tools: read-only shell commands,
 # and writing its result file. Reading files inside the checkout and the --add-dir folders needs no permission.
@@ -365,7 +369,8 @@ def prepare(key, workdir, clones_dir, token, admins=()):
             raise RuntimeError(f"GitHub hasn't updated #{number}'s code to its last push yet. Retry in a few minutes.")
         git(["clone", "--local", "--no-checkout", clone, checkout])
         git(["fetch", "--force", "--no-tags", "origin"] + refs, cwd=checkout)
-    git(["checkout", "--quiet", "--detach", head], cwd=checkout)
+    # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
+    git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
     return {"head": head, "base": f"origin/{base}"}
 
 
@@ -374,14 +379,24 @@ def remove_checkout(workdir):
 
 
 def review_prompt(key, base, agents=None):
-    """The prompt for a PR. agents: the subagents to run, None for all; the others' lines are left out."""
+    """The prompt for a PR. agents: the subagents to run, None for all; the others' lines are left out, and so are
+    the blocks between <!-- name --> and <!-- /name --> of the ones that are off. The markers never go in."""
     with open(PROMPT_PATH) as f:
         lines = f.read().splitlines(keepends=True)
     off = set(SUBAGENTS) - set(SUBAGENTS if agents is None else agents)
-    prompt = "".join(
-        line for line in lines
-        if not (match := re.match(r"\s*- `([\w-]+)`:", line)) or match.group(1) not in off
-    )
+    kept, skipping = [], None
+    for line in lines:
+        if marker := re.fullmatch(r"<!-- (/?)([\w-]+) -->\n?", line):
+            closing, name = marker.groups()
+            if not closing and name in off:
+                skipping = name
+            elif closing and name == skipping:
+                skipping = None
+            continue
+        if skipping or ((match := re.match(r"\s*- `([\w-]+)`:", line)) and match.group(1) in off):
+            continue
+        kept.append(line)
+    prompt = "".join(kept)
     for name, value in {"key": key, "base": base}.items():
         prompt = prompt.replace("{{" + name + "}}", value)
     return prompt
@@ -390,19 +405,27 @@ def review_prompt(key, base, agents=None):
 def start(key, workdir, session_id, base, model=None, effort=None, context=None, agents=None, max_ai_credits=None):
     """Start Copilot in the background; returns the Popen. It outlives the app, so a restart can pick it up.
     model, effort, context: None for Copilot's own setting. The subagents inherit them. agents: as review_prompt()."""
+    return launch(review_prompt(key, base, agents), workdir, workdir, session_id, f"Review {key}",
+                  os.path.join(workdir, "result.json"), model, effort, context, max_ai_credits)
+
+
+def launch(prompt, workdir, files, session_id, name, output, model=None, effort=None, context=None,
+           max_ai_credits=None):
+    """Run Copilot headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
+    log (copilot.log), usage.json and transcript (session.md). output: the one file it may write."""
     copilot = find_copilot()
     if not copilot:
         raise RuntimeError("Copilot CLI not found; install it with `brew install copilot-cli`")
-    prompt = review_prompt(key, base, agents)
+    os.makedirs(files, exist_ok=True)
     cmd = [
         copilot, "-p", prompt,
         "--no-ask-user", "--disable-builtin-mcps", "--sandbox", "--disallow-temp-dir",
         "--add-dir", COPILOT_DIR,
-        "--session-id", session_id, "--name", f"Review {key}",
+        "--session-id", session_id, "--name", name,
         "--output-format", "json",
-        "--usage-output-file", os.path.join(workdir, "usage.json"),
-        "--share", os.path.join(workdir, "session.md"),
-        f'--allow-tool=write({os.path.join(workdir, "result.json")})',
+        "--usage-output-file", os.path.join(files, "usage.json"),
+        "--share", os.path.join(files, "session.md"),
+        f"--allow-tool=write({output})",
     ]
     cmd += [f"--allow-tool=shell({command})" for command in ALLOWED_SHELL]
     cmd += [f"--deny-tool={tool}" for tool in DENIED_TOOLS]
@@ -416,11 +439,89 @@ def start(key, workdir, session_id, base, model=None, effort=None, context=None,
         cmd += ["--max-ai-credits", str(max_ai_credits)]
     # COPILOT_ALLOW_ALL would approve every tool, and "true" would also trust the checkout's hooks and MCP servers
     env = {k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"}
-    log = open(os.path.join(workdir, "copilot.log"), "w")
     # The review folder is the working directory: the sandbox only reads there. It isn't the checkout either, so
-    # Copilot doesn't load the PR's own instructions, agents or hooks.
-    return subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
-                            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    # Copilot doesn't load the PR's own instructions, agents or hooks. Copilot gets its own copy of the log file.
+    with open(os.path.join(files, "copilot.log"), "w") as log:
+        return subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+# --- Re-checking one comment ------------------------------------------------------
+
+RECHECK_PROMPT_PATH = os.path.join(COPILOT_DIR, "recheck-prompt.md")
+RECHECK_VERDICTS = VERDICTS + ["rejected"]
+
+
+def recheck_dir(workdir, cid):
+    return os.path.join(workdir, "recheck", str(cid))
+
+
+def recheck_prompt(key, comment, concerns, output):
+    """The prompt for a re-check of one comment, with the concerns of Claude's explanation of it."""
+    finding = {k: comment[k] for k in ("severity", "title", "path", "line", "body", "source")}
+    with open(RECHECK_PROMPT_PATH) as f:
+        prompt = f.read()
+    for name, value in {"key": key, "finding": json.dumps(dict(finding, id=0), indent=2), "concerns": concerns,
+                        "output": output}.items():
+        prompt = prompt.replace("{{" + name + "}}", value)
+    return prompt
+
+
+def start_recheck(key, workdir, cid, session_id, comment, concerns, model=None, effort=None, context=None):
+    """Have Copilot's verifier check one comment again, against Claude's concerns about it. Needs the checkout.
+    Its verdict goes to recheck_dir()/verdict.json; returns the Popen."""
+    files = recheck_dir(workdir, cid)
+    shutil.rmtree(files, ignore_errors=True)  # an earlier re-check's
+    output = os.path.join(files, "verdict.json")
+    return launch(recheck_prompt(key, comment, concerns, os.path.relpath(output, workdir)), workdir, files,
+                  session_id, f"Re-check {key}", output, model, effort, context)
+
+
+def read_recheck(workdir, cid):
+    """The verifier's verdict on the comment: {"verdict": one of RECHECK_VERDICTS, "reason", and for corrected and
+    question, "severity", "title", "body"}; raises RuntimeError with why there's none."""
+    files = recheck_dir(workdir, cid)
+    try:
+        with open(os.path.join(files, "verdict.json")) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        error, said = why_no_result(files)
+        raise RuntimeError(f"Copilot stopped before writing a verdict: {error}" if error else
+                           "Copilot finished without a verdict" + (f". It said: {said}" if said else ".")) from None
+    except ValueError as e:
+        raise RuntimeError(f"Copilot wrote an invalid verdict: {e}") from None
+    if not isinstance(data, dict) or data.get("verdict") not in RECHECK_VERDICTS:
+        raise RuntimeError("Copilot wrote a verdict that isn't one of " + ", ".join(RECHECK_VERDICTS) + ".")
+    outcome = {"verdict": data["verdict"], "reason": str(data.get("reason") or "").strip()}
+    if data["verdict"] in ("corrected", "question"):
+        body = data.get("body")
+        if not (isinstance(body, str) and body.strip()):
+            raise RuntimeError(f'Copilot said "{data["verdict"]}" without the corrected comment.')
+        outcome.update(severity="QUESTION" if data["verdict"] == "question" else severity(data.get("severity")),
+                       title=str(data.get("title") or "").strip(), body=body.strip())
+    return outcome
+
+
+def apply_recheck(result, cid, outcome):
+    """Apply a re-check's verdict to the comment with id cid in a read_result() result: kept, corrected (its new
+    level, title and text), or dropped to "rejected". Returns "kept", "corrected" or "dropped"; None when the
+    comment is gone (pushed, or discarded meanwhile)."""
+    comment = next((c for c in result["comments"] if str(c["id"]) == str(cid)), None)
+    if comment is None:
+        return None
+    note = (outcome["reason"] + " " if outcome["reason"] else "") + "(Re-checked after Claude's explanation.)"
+    if outcome["verdict"] == "rejected":
+        result["comments"].remove(comment)
+        result["rejected"].append({"title": comment["title"], "source": comment["source"],
+                                   "sources": comment.get("sources") or [], "reason": note})
+        return "dropped"
+    if outcome["verdict"] == "confirmed":
+        comment["verification"] = {"verdict": "confirmed", "note": note}
+        return "kept"
+    comment.update({k: outcome[k] for k in ("severity", "title", "body")},
+                   verification={"verdict": outcome["verdict"], "note": note})
+    result["comments"].sort(key=lambda c: SEVERITIES.index(c["severity"]))
+    return "corrected"
 
 
 def stop(pid):
@@ -442,7 +543,12 @@ def alive(pid):
 
 def read_result(workdir):
     """Copilot's comments: {"summary": str, "summary_edited": bool,
-    "comments": [{"severity", "title", "path", "line", "body", "source", "edited"}]}; raises if missing."""
+    "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
+                  "verification"}],
+    "rejected": [{"title", "source", "reason"}]}; raises if missing.
+    id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
+    verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off.
+    rejected: the findings the verifier turned down, with why."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
     try:
@@ -458,23 +564,58 @@ def read_result(workdir):
     except ValueError as e:
         raise RuntimeError(f"Copilot wrote an invalid result.json: {e}") from None
     comments = []
-    for c in result.get("comments") or []:
+    for i, c in enumerate(result.get("comments") or []):
         if not (isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].strip()):
             continue
         path = c.get("path") if isinstance(c.get("path"), str) and c.get("path") else None
         line = c.get("line") if isinstance(c.get("line"), int) and path else None
         comments.append({
+            "id": c["id"] if isinstance(c.get("id"), int) and not isinstance(c["id"], bool) else i,
             "severity": severity(c.get("severity")),
             "title": str(c.get("title") or "").strip(),
             "path": path,
             "line": line,
             "body": c["body"].strip(),
             "source": str(c.get("source", "")),
+            "sources": sources(c),
             "edited": c.get("edited") is True,  # by me, in the review window
+            "verification": verification(c.get("verification")),
         })
     comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Copilot's order within a level
+    rejected = [{"title": str(r.get("title") or "").strip(), "source": str(r.get("source") or ""),
+                 "sources": sources(r), "reason": str(r.get("reason") or "").strip()}
+                for r in result.get("rejected") or [] if isinstance(r, dict)]
     return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
-            "comments": comments}
+            "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]]}
+
+
+def sources(comment):
+    """Every subagent that found what the comment says, by its source name ("code"), the one whose wording it
+    kept first: its "sources", else its "source" alone."""
+    names = [comment.get("source")] + (comment.get("sources") if isinstance(comment.get("sources"), list) else [])
+    seen = []
+    for name in names:
+        if isinstance(name, str) and name.strip() and name.strip() not in seen:
+            seen.append(name.strip())
+    return seen
+
+
+def verification(value):
+    """The verifier's sign-off of a comment, {"verdict", "note"}, or None when there's none."""
+    if not (isinstance(value, dict) and value.get("verdict") in VERDICTS):
+        return None
+    return {"verdict": value["verdict"], "note": str(value.get("note") or "").strip()}
+
+
+def signed_off(result):
+    """Hold back the comments the verifier didn't sign off, e.g. when the orchestrator skipped it: they go to
+    "rejected", so nothing reaches me unverified. Returns how many it held back."""
+    held = [c for c in result["comments"] if c["verification"] is None]
+    result["comments"] = [c for c in result["comments"] if c["verification"] is not None]
+    result["rejected"] += [{"title": c["title"], "source": c["source"], "sources": c["sources"],
+                            "reason": "Verification didn't sign it off, so it wasn't checked against the code."}
+                           for c in held]
+    return len(held)
 
 
 def save_result(workdir, result):
@@ -609,9 +750,9 @@ def summary_on_pr(summary, existing):
                for e in existing if e["path"] is None)
 
 
-def push(key, workdir, head, comments, token, summary=None):
+def push(key, workdir, head, comments, token, summary=None, approve=False):
     """Post the comments as one review on the reviewed commit. Its text is the summary, if given, and the comments on
-    lines outside the diff."""
+    lines outside the diff. approve: the review also approves the PR at that commit."""
     owner, name, number = split_key(key)
     with open(os.path.join(workdir, "context", "diff.patch")) as f:
         lines = commentable_lines(f.read())
@@ -619,7 +760,7 @@ def push(key, workdir, head, comments, token, summary=None):
     general = [c for c in comments if c not in inline]
     review = {
         "commit_id": head,
-        "event": "COMMENT",
+        "event": "APPROVE" if approve else "COMMENT",
         "comments": [
             {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": comment_text(c)} for c in inline
         ],

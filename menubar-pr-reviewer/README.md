@@ -17,22 +17,30 @@ Watches GitHub repos for pull requests to review, from the macOS menu bar (built
 - **Copilot review**: Copilot checks the PR in the background for acceptance criteria, alignment with the repo's docs, technical correctness, test coverage, needless complexity, and the conventions the repo already follows in that area. Click **Review** on its row; the button shows how it's going. When it's done, a banner shows in the top-right corner: click it to open the comments, or after a failure, to retry. It goes away after 8 seconds (not while the mouse is on it) and isn't kept in Notification Center.
 - **Review any PR**: **Review a PR…** in the menu reviews a PR the menu doesn't offer, e.g. in a repo you don't track, a draft, your own, or one the author filters leave out. Paste its URL (it's filled in when the clipboard holds one). It's listed in To review with a **Remove** button, and stays until it's merged or closed, or you remove it.
 - **Repo's own review rules**: when a repo has its own PR review guidelines (review instructions, skills or agents under `.github/`, or a review section in `AGENTS.md`), Copilot checks the PR against them too. It reads them from the base branch, so the PR can't change the rules it's checked against, and takes only their checks, not their steps for posting or fetching tickets.
+- **Verified comments**: before a comment reaches you, a separate Verification subagent checks it against the code: is the problem real, does the suggested fix work and fit the repo, is the level right. It signs it off, corrects it, or turns it into a `QUESTION`; the rest are dropped. Each comment says how it was verified, and why; the review window lists the dropped ones at the bottom, with the reason. On by default; untick **Verification** under **Subagents** in **Settings…** to skip it.
 - **Comment levels**: each comment is marked `MUST-FIX`, `SHOULD-FIX`, `QUESTION`, `CONSIDER` or `NITPICK`, in the sb-fe-mfe review format. Copilot only suggests fixes it's confident about; when it's unsure, or the acceptance criteria, docs and code disagree, it asks the author a `QUESTION` instead.
+- **Facts only**: every check, and the review prompt, may only claim what it read in the files, and says where. Nothing invented (no API, prop, file, test or doc it didn't open) and nothing overstated: "duplicates", "unused", "untested" or "breaks" need the comparison, search or trace behind them, and the scope and level are what the evidence shows. Verification checks each claim of a comment on its own, and narrows or drops an overstated one.
 - **Repo admins**: tell Copilot who a repo's tech lead and architects are, so it doesn't ask an architect to get the architects' sign-off. When the author is one of them, it only checks the change is deliberate; when one of them already approved the PR or agreed in a comment, it doesn't ask. In **Settings…**: **Admins…** on the repo's row, or `pr_reviewer.py admins owner/repo alice bob`.
 - **No tags**: Copilot never @-mentions anyone in its comments, so nobody gets notified by them, even if the PR or its comments ask for it. To allow a tag, ask for it in [`copilot/review-prompt.md`](copilot/review-prompt.md).
-- **Readable prompt**: see exactly what Copilot is told. In **Settings…**: **Review prompt…**.
+- **Readable prompts**: see exactly what Copilot is told for reviews and re-checks, and what Claude is told for **Explain**. In **Settings…**: **Prompts…**.
 - **Check before posting**: you see every comment, and the AI credits spent, before anything goes to GitHub, and pick which to post: each comment, and the summary, has a checkbox. The summary starts unticked. Click **Ready to comment** to open the review window, then **Push** to post the ticked ones as one review.
 - **Edit comments**: change a comment's level, title or text before pushing it, and the summary's text. Click **Edit** on it in the review window, change the Markdown, and **Save**. Edits are kept when you close the window, and the comment says "edited". **Push** waits until you save or cancel.
 - **See the code**: each comment on a line shows the code it's about, as GitHub does: removed lines in red, added ones in green, with line numbers and the commented line in bold. Open a finished review with **Ready to comment**.
+- **Explain**: Claude explains a comment in plain words, to learn from it: what's wrong, why it matters, how the fix works, and why that component or pattern was suggested over the alternatives. Click a comment in the review window, anywhere in it, or its **Explain** link; the explanation shows in the pane at the right, which is always there. It's kept, so clicking the comment again doesn't ask again; **Explain again** does. It runs on your Claude subscription, not on AI credits: pick the model, effort, context window and login in **Settings…** under **Explanations**.
+- **Explain all**: explains every comment that has no current explanation (never explained, failed, edited since, or without a verdict) at once. Click **Explain all** at the top right of the pane; its title says how many, e.g. **Explain all (3)**.
+- **Explanation verdict**: Claude also says whether the comment holds up in the code, and the comment gets a coloured mark: green "explanation agrees", amber "partly correct" (e.g. overstated), red "incorrect". An amber or red one is unticked, so it isn't pushed unless you tick it again, and its reason, Claude's concern, shows right under the mark in the same colour. An explanation without a verdict, e.g. one from before verdicts, is marked grey: click **Explain again** for one.
+- **Re-check with Copilot**: when Claude finds a comment partly correct or incorrect, **Re-check with Copilot** in the pane has Copilot's Verification agent check Claude's concerns against the code, then keep, correct or drop the comment. It uses AI credits, within the monthly budget.
 - **No duplicate comments**: comments already on the PR, by anyone, are left out, including ones posted while you were reading.
 - **Approve**: approves the PR from the review window, with or without comments. A PR you reviewed before that's back in To review, e.g. once your comments are resolved, has an **Approve** button on its row too.
+- **Push and approve**: posts the ticked comments and approves the PR in one go, as one review, so the author gets one notification. Click the arrow at the right of **Push** in the review window, as in VS Code's Commit button. Return still pushes.
 - **Follow-ups**: PRs you reviewed wait in **Reviewed** and come back to **To review** when all your comments are resolved, the author asks for another review, or your review is dismissed (e.g. an approval dismissed by a new push). Approved ones wait in the **Approved** submenu.
 - **Automation**: reviews PRs by itself a while after they're ready (30 minutes by default), and can push the comments and approve PRs whose review found nothing. All off by default. In **Settings…** → **Automation**. The row says when, in blue: "auto-review in 12m". Nothing automatic happens in the first 5 minutes after the app starts, so you can see what's due first.
 - **Review model, effort and context**: the Copilot model reviews run on, how hard it thinks, and its context window. Pick them in **Settings…** under **Copilot reviews**; they apply to reviews started from then on, the subagents included. By default: the model set in Copilot CLI, medium effort, long context.
-- **Pick the subagents**: skip some of the six checks for a while, e.g. to save AI credits. Untick them in **Settings…** under **Subagents**; reviews started from then on leave them out. At least one stays on.
-- **Monthly budget**: a limit on the AI credits reviews may use per calendar month. Once it's used up, **Review** turns into **Over budget** and no new review starts; one that already started runs to its end. Set it in **Settings…**. The share used shows in green, amber from 80% and red once it's used up.
-- **AI credit statistics**: a dashboard of the credits spent today, this week and this month (against the budget), per day, per agent, per model, and per PR and review round, with the model each round ran on. Click **Today**, **This week**, **This month** or **All time** to see the agents, models and reviewed PRs of that period. Pick a model at the bottom of the window to see only the reviews that used it. Open **Review statistics…** in the menu; its subtitle has the totals. Or run `pr_reviewer.py stats` (`--model` for one model).
-- **Safe reviews**: Copilot only reads; it runs sandboxed, with no network or GitHub access. Only the app posts, and only when you click.
+- **Coloured checks**: each comment names the checks that found it, each in its own colour, e.g. **Technical correctness** in indigo and **Test coverage** in green when both did. Change a check's colour in **Settings…** under **Subagents**: click the colour next to it.
+- **Pick the subagents**: skip some of the six checks, or Verification, for a while, e.g. to save AI credits. Untick them in **Settings…** under **Subagents**; reviews started from then on leave them out. At least one check stays on.
+- **Monthly budget**: a limit on the AI credits reviews and re-checks may use per calendar month. Once it's used up, **Review** turns into **Over budget** and no new review starts; one that already started runs to its end. Set it in **Settings…**. The share used shows in green, amber from 80% and red once it's used up.
+- **AI credit statistics**: a dashboard of the credits spent today, this week and this month (against the budget), per day, per agent, per model, and per PR and review round, with the model each round ran on. Re-checks count in the totals. Click **Today**, **This week**, **This month** or **All time** to see the agents, models and reviewed PRs of that period. Pick a model at the bottom of the window to see only the reviews that used it. Open **Review statistics…** in the menu; its subtitle has the totals. Or run `pr_reviewer.py stats` (`--model` for one model).
+- **Safe reviews**: Copilot only reads; it runs sandboxed, with no network or GitHub access. Claude, for explanations, only reads the review folder: no shell, no edits, no web, and none of the PR's own settings or hooks. Only the app posts, and only when you click.
 - **Command line**: add and remove repos, set their admins, edit the author lists and set the budget from the terminal, also while the app runs.
 
 ## Groups
@@ -79,7 +87,7 @@ The menu bar count is the number of PRs in To review and To approve.
 
 <img src="screenshots/settings.png" width="600" alt="Settings window">
 
-**Settings…** opens a window. A text field is saved when you press Return or leave it, a checkbox when you click it. When a value isn't valid, the field goes back to the saved one and the line under it says why.
+**Settings…** opens a window, as tall as the screen allows: when the settings are taller, they scroll, and you can make the window taller up to their height. A text field is saved when you press Return or leave it, a checkbox when you click it. When a value isn't valid, the field goes back to the saved one and the line under it says why.
 
 - **Repositories**: the tracked repos, with their open PRs, or the error when one can't be read. Paste a repo URL (any github.com page in the repo works) or `owner/repo` and press **Track**; when the clipboard holds a repo you don't track yet, the window opens with it filled in. **Admins…** sets the repo's tech lead and architects (see [Copilot reviews](#copilot-reviews)); the row counts them. **Remove** stops tracking a repo (it asks first: its Copilot reviews are deleted).
 - **Check for PRs every**: how often the tracked repos are checked, in minutes; 15 by default.
@@ -89,8 +97,8 @@ The menu bar count is the number of PRs in To review and To approve.
 - **Review model**: the model new reviews run on: **Copilot default** (the model set in Copilot CLI, shown in brackets), **Auto** (Copilot picks), or one of the models Copilot CLI offers. Running reviews keep theirs.
 - **Thinking effort**: the reasoning effort reviews run with (`--reasoning-effort`), from None to Max; Medium by default.
 - **Context window**: Standard or Long context (`--context`); Long context by default. It's priced higher on the models that have context tiers.
-- **Subagents**: the checks reviews run (see [Copilot reviews](#copilot-reviews)), all on by default. An unticked one is left out of the prompt of reviews that start from then on, and **Review prompt…** marks it off. Unticking the last one doesn't work: the box ticks itself again and the line under it says why.
-- **Review prompt…**: shows the prompt Copilot gets and the subagents' instructions, read-only, from the files in [`copilot/`](copilot/).
+- **Subagents**: the checks reviews run, and Verification, which signs off their findings (see [Copilot reviews](#copilot-reviews)), all on by default. An unticked one is left out of the prompt of reviews that start from then on, and **Prompts…** marks it off. Unticking the last check doesn't work, as Verification alone would have nothing to verify: the box ticks itself again and the line under it says why. The colour next to each check is how the comments it found are marked in the review window: click it to pick another. Open review windows follow right away.
+- **Prompts…**: shows the prompts Copilot gets for reviews and re-checks and the subagents' instructions, from the files in [`copilot/`](copilot/), and the prompt **Explain** gives Claude, from [`claude/explain-prompt.md`](claude/explain-prompt.md), read-only.
 
 **Automation** (all off by default):
 
@@ -100,6 +108,13 @@ The menu bar count is the number of PRs in To review and To approve.
 - **Approve when there are no comments**: approves PRs in To review whose review (yours or automatic) found nothing. It asks before turning on.
 
 Nothing is pushed or approved automatically when the PR got new commits after its review started, or when an automatic attempt failed; those stay for you. And nothing automatic happens in the first 5 minutes after the app starts: reviews that came due while it was off start after that, and the rows count down to it.
+
+**Explanations** (see [Explain](#explain)):
+
+- **Claude model**: **Claude Code default** (the model set in Claude Code), or the latest Fable, Opus, Sonnet or Haiku.
+- **Thinking effort**: Low to Max (`--effort`); Medium by default.
+- **Context window**: the current models all have 1M, the default. 500K or 200K sum up the conversation sooner (`--autocompact`); an explanation rarely gets that long.
+- **Account**: the Claude login explanations run on, with who's signed in and their plan. `~/.claude` is the one `claude` uses. To add another, e.g. a personal one next to a work one, sign in once into its own folder; it shows up here as `~/.claude-<name>`. Only the folder's path goes in the config; the login stays in the macOS Keychain.
 
 The author lists take GitHub logins (case doesn't matter, `@` and `[bot]` are optional). They don't apply to Reviewed: a PR you reviewed stays there whoever wrote it.
 
@@ -122,7 +137,7 @@ A PR moves to Reviewed once a review of yours is on GitHub, e.g. after pushing t
 
 ## Copilot reviews
 
-<img src="screenshots/review.png" width="720" alt="Review window">
+<img src="screenshots/review.png" width="1240" alt="Review window">
 
 **Review** gathers the PR's description, linked issues, diff and existing comments into a review folder, checks out the PR's head commit there, and runs [Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) headless (`copilot -p`) in that folder. The prompt is in [`copilot/review-prompt.md`](copilot/review-prompt.md). It has six subagents, in [`copilot/.github/agents/`](copilot/.github/agents/), check the PR in parallel:
 
@@ -133,7 +148,16 @@ A PR moves to Reviewed once a review of yours is on GitHub, e.g. after pushing t
 - `prr-simplicity`: does it add complexity that could go without changing behaviour: dead code, pass-through wrappers, options nobody uses, defensive checks the nearby code doesn't need? Its findings are `CONSIDER`s.
 - `prr-conventions`: does it follow the conventions the repo already uses in that area (how the other endpoints handle errors, how similar components or services are built, naming, patterns, tests)? These are inferred from examples, so its findings are always `QUESTION`s that name the examples and ask whether the difference is intended.
 
-Copilot merges their findings, keeping the wording of the subagent the finding belongs to, and drops the ones an existing comment already makes, whoever wrote it. When a subagent couldn't check something the author has to act on, e.g. a linked issue it couldn't read, it adds a `QUESTION` saying so. Subagents unticked under **Subagents** in **Settings…** don't run.
+Copilot merges their findings, keeping the wording of the subagent the finding belongs to and noting every subagent that found it (the review window lists them all, each in its colour), and drops the ones an existing comment already makes, whoever wrote it. When a subagent couldn't check something the author has to act on, e.g. a linked issue it couldn't read, it adds a `QUESTION` saying so. Subagents unticked under **Subagents** in **Settings…** don't run.
+
+Then a seventh subagent, `prr-verify` (**Verification**), checks the merged findings against the code at the PR's head, not against their own reasoning. Is the problem real (it traces whether the case can happen)? Is it in what the PR changes? Does the suggested fix solve it, compile, use real props and APIs in the versions the repo has, and break no other caller? Is the level justified? Each finding gets a verdict:
+
+- `confirmed`: kept as it is.
+- `corrected`: the problem is real but the fix, the level or the wording wasn't; its corrected version replaces it.
+- `question`: it can't be told from the code; it becomes a `QUESTION` to the author.
+- `rejected`: wrong, not in the PR, or already on it; left out, and listed under **Dropped in verification** in the review window, with the reason.
+
+The review window marks each comment "verified", "corrected in verification" or "made a question in verification", and shows the verifier's reason under it. The app enforces the sign-off too: when a review ran with Verification on, a comment Copilot wrote without a verdict is held back with the dropped ones, so nothing reaches you unchecked. Its instructions are in [`copilot/.github/agents/prr-verify.agent.md`](copilot/.github/agents/prr-verify.agent.md); with it unticked, its step is left out of the prompt and the comments come as the checks wrote them.
 
 Each comment has a level, and they're listed in this order: `MUST-FIX` (blocks the merge), `SHOULD-FIX` (breaks the repo's guidelines), `QUESTION` (needs the author's answer), `CONSIDER` (an improvement), `NITPICK` (style, only when a repo doc backs it). Comments are posted in the format of the sb-fe-mfe review guidelines:
 
@@ -153,7 +177,7 @@ When a repo's docs ask for the architects' or the tech lead's agreement on somet
 
 A row with a finished review says how many comments are must-fix.
 
-The **Ready to comment** window lists the comments to push, the summary, and the AI credits used by each agent and in total. Its numbers come from the Copilot session's log, `~/.copilot/session-state/<session>/events.jsonl`. Under a comment on a line is the code around it: the PR's diff from `context/diff.patch`, or, for a line outside the diff, the file at the reviewed commit from the repo's clone. Each comment, and the summary, has a checkbox. The comments start ticked and the summary unticked; **Push** posts the ticked ones as one review, and its title says what that is ("Push 3 + summary"). A ticked summary becomes the review's text; comments on lines outside the diff go there too, and the rest sit on their lines. Right before posting, the app checks the PR again and leaves out comments that someone has meanwhile posted. When there's nothing to push, there's no Push button. **Approve** approves the PR at the commit Copilot reviewed, with or without comments to push: when there are some, it asks first, and they stay in the window to push or discard. If the PR got new commits since the review (the window and the row say so), GitHub won't take an approval of the reviewed commit; **Approve** then asks whether to approve the latest commit anyway, or you can discard the review and review it again. **Edit**, at the right of a comment, turns it into fields: its level, its title, and its text as the Markdown that gets posted. The summary's **Edit** shows only when it can be pushed. **Save** keeps the change in the review's `result.json`, so it lasts until you push or discard the review; **Cancel** drops it. File and line stay as Copilot set them. While a comment is open for editing, **Push** is greyed out. **Discard review** deletes the comments, and **Copilot session** opens the transcript. **Open on GitHub ↗**, next to the PR's title, opens the PR in the browser.
+The **Ready to comment** window lists the comments to push, the summary, and the AI credits used by each agent and in total. Its numbers come from the Copilot session's log, `~/.copilot/session-state/<session>/events.jsonl`. Under a comment on a line is the code around it: the PR's diff from `context/diff.patch`, or, for a line outside the diff, the file at the reviewed commit from the repo's clone. Each comment, and the summary, has a checkbox. The comments start ticked and the summary unticked; **Push** posts the ticked ones as one review, and its title says what that is ("Push 3 + summary"). A ticked summary becomes the review's text; comments on lines outside the diff go there too, and the rest sit on their lines. Right before posting, the app checks the PR again and leaves out comments that someone has meanwhile posted. When there's nothing to push, there's no Push button. Return pushes too, unless you're typing in a comment being edited. The arrow at the right of **Push** has **Push 3 comments and approve**: the ticked comments and the approval go as one review on the reviewed commit, so the author gets one notification, and the PR moves to Approved. If the PR got new commits since the review, it asks first; then the comments go on the reviewed commit, where their lines are, and the approval on the latest commit. **Approve** approves the PR at the commit Copilot reviewed, with or without comments to push: when there are some, it asks first, and they stay in the window to push or discard. If the PR got new commits since the review (the window and the row say so), GitHub won't take an approval of the reviewed commit; **Approve** then asks whether to approve the latest commit anyway, or you can discard the review and review it again. **Edit**, at the right of a comment, turns it into fields: its level, its title, and its text as the Markdown that gets posted. The summary's **Edit** shows only when it can be pushed. **Save** keeps the change in the review's `result.json`, so it lasts until you push or discard the review; **Cancel** drops it. File and line stay as Copilot set them. While a comment is open for editing, **Push** is greyed out. **Discard review** deletes the comments, and **Copilot session** opens the transcript. **Open on GitHub ↗**, next to the PR's title, opens the PR in the browser.
 
 Copilot only reads and reports; the app posts the comments, after you've seen them. Because the PR's description and comments are written by others, Copilot runs with an allowlist instead of `--allow-all-tools`:
 
@@ -161,12 +185,53 @@ Copilot only reads and reports; the app posts the comments, after you've seen th
 - writing only its result file
 - `--sandbox` (shell commands run in macOS's `sandbox-exec`, and can only read the review folder), no network (`--deny-tool=url`), no GitHub MCP server, and `gh`, `curl`, `wget`, `git push` and `git fetch` denied
 - the working directory is the review folder, not the PR's checkout, so Copilot doesn't load instructions, agents or hooks that the PR adds
+- no symlinks in the checkout: one the PR adds becomes a file holding its target, so it can't point outside the review folder
 
 Setup: install Copilot CLI (`brew install copilot-cli`) and sign in once with `copilot login`. Optional key in `config.json`:
 
 - `"copilot_max_ai_credits"`: a cap per review (at least 30), passed as `--max-ai-credits`. A review that reaches it stops without a result: the failed review says so.
 
 Reviews keep running when the app quits, and the app picks them up when it starts again. Only one instance runs at a time: a second one quits with a notification, since both would start the same automatic reviews and delete each other's results. A finished review whose files are gone shows as **Review failed**.
+
+### Explain
+
+<img src="screenshots/explain.png" width="1240" alt="Review window with an explanation">
+
+**Explain**, on a comment in the review window, has [Claude Code](https://claude.com/claude-code) explain it for someone still learning: what's wrong, why it matters, how the suggested fix works, and why a component, library or pattern was suggested, with where the repo already uses it. When it thinks the comment is wrong or overstated, it says so first.
+
+The review window always has the explanation pane at the right, and opens in the middle of the screen. Click a comment, anywhere in its row (dragging over text to copy it doesn't count), or its **Explain** link: the pane shows its explanation, with the model, effort and time it took, and the comment is tinted. The first click starts one. The link turns into **Explaining…** while Claude works (a minute or so; **Stop** in the pane stops it) and **Explanation** once it's done; meanwhile you can look at other comments. The explanation is kept with the review, also across restarts, until the review is pushed or discarded. When you edit the comment afterwards, the pane says so; **Explain again** explains the new text. Several comments can be explained at once: **Explain all**, at the top right of the pane, starts one for every comment that was never explained, failed, was edited since, or has no verdict, and skips the ones being explained and the current ones. Its title counts them, e.g. **Explain all (3)**, and it's greyed out when there are none. Each runs as its own Claude session, all at once, so they use your subscription's limits faster than one by one.
+
+Claude ends with a verdict on the comment, from what it found in the code, and the comment gets a mark, in the row and in the pane:
+
+- green **explanation agrees**: the problem is real and the fix works
+- amber **explanation: partly correct**: the problem is real, but the comment is overstated (it claims more than the code shows, or its level is too high), or the fix or part of the reasoning isn't right
+- red **explanation: incorrect**: the problem isn't real, or the fix would make things worse
+- grey **explanation without a verdict**: Claude didn't end with one, e.g. an explanation from before verdicts; **Explain again** gets one
+
+For an amber or red verdict, Claude starts with its **Concern**: in a sentence or two, what's wrong with the comment and what would be right instead (a narrower comment, another fix, or skipping it). It shows in the verdict's colour under the comment's mark, so you see the reason without opening the explanation, and at the top of the pane, highlighted. An amber or red verdict unticks the comment, once: tick it again to push it anyway. A comment edited since loses its mark until it's explained again.
+
+**Re-check with Copilot**, in the pane of an amber or red comment, sends the comment and Claude's explanation back to Copilot's `prr-verify` subagent, with the prompt in [`copilot/recheck-prompt.md`](copilot/recheck-prompt.md). It checks each of Claude's concerns against the code and gives its verdict, which is applied to the comment:
+
+- confirmed: the comment stays; its mark adds "Copilot re-checked and kept it"
+- corrected or made a question: the comment is replaced by Copilot's version, which you can explain again
+- rejected: the comment is dropped, and listed under **Dropped in verification** with the reason
+
+The pane says what it did and why, and the AI credits it used. A re-check runs locked down as reviews are, on the review's model, effort and context, and counts in the monthly budget and the statistics (as its own `recheck` event, not as a review round). It isn't possible while the budget is used up.
+
+It runs `claude -p` with the prompt in [`claude/explain-prompt.md`](claude/explain-prompt.md), in the review folder: Claude reads the PR's description and diff, a checkout of the reviewed commit (made again from the repo's clone, and removed when the explanations are done), and Copilot's transcript, to see why it suggested something. It can only read files there:
+
+- only the `Read`, `Grep` and `Glob` tools: no shell, no edits, no web
+- no settings, hooks, MCP servers or skills (`--setting-sources ""`, `--strict-mcp-config`, `--disable-slash-commands`), and no saved session
+- the working directory is the review folder, not the checkout, so a `CLAUDE.md` or `.claude/` the PR adds isn't loaded
+- no symlinks in the checkout: one the PR adds becomes a file holding its target, so it can't point Claude outside the folder
+
+Every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variable and `CLAUDE_CODE_OAUTH_TOKEN` are left out of its environment, so it runs on the picked login's subscription, never on an API key, a token or another provider.
+
+Setup: install Claude Code and sign in once by running `claude`. To use another login than the one in `~/.claude`, sign in into its own folder, then pick it under **Account** in **Settings…**:
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-personal claude
+```
 
 ## Statistics
 
@@ -184,8 +249,8 @@ Every review is logged to `history.jsonl` next to the config when it ends, and s
 
 - Polls every 15 minutes by default (**Check for PRs every** in **Settings…**), every 2 minutes after an error. Each repo is one GraphQL request per 50 open PRs.
 - The token comes from the GitHub CLI (`gh auth token`), so run `gh auth login` once. The token is never stored.
-- `~/Library/Application Support/menubar-pr-reviewer/` holds `config.json` (repos and their admins, check interval, author lists, budget, automation, Copilot options), `state.json` (the PRs already seen or ignored, and the Copilot reviews) and `history.jsonl` (the reviews' log). The app reloads the config within a second when it changes on disk.
-- Reviews work in `reviews/` next to them. Each repo is cloned once into `clones/` (the first review of a repo takes longer), and each review gets a quick, hardlinked clone of it in its folder. A review's checkout is removed when Copilot is done, and the rest when it's pushed or discarded, or the PR is closed.
+- `~/Library/Application Support/menubar-pr-reviewer/` holds `config.json` (repos and their admins, check interval, author lists, budget, automation, Copilot and Claude options), `state.json` (the PRs already seen or ignored, and the Copilot reviews) and `history.jsonl` (the reviews' log). The app reloads the config within a second when it changes on disk.
+- Reviews work in `reviews/` next to them. Each repo is cloned once into `clones/` (the first review of a repo takes longer), and each review gets a quick, hardlinked clone of it in its folder. A review's checkout is removed when Copilot is done, and the rest when it's pushed or discarded, or the PR is closed. Explanations go in its `explain/` folder.
 
 ## Usage
 
@@ -222,7 +287,7 @@ python3 -m venv .venv
 
 ## Tests
 
-The logic is covered by tests: which group a PR is in and when it moves, automation, reading Copilot's results and credits, what gets posted, the history and statistics, the settings, the config and the command line. They run on scratch folders, with GitHub and Copilot stubbed, in under a second. The menus and windows aren't; check those by hand.
+The logic is covered by tests: which group a PR is in and when it moves, automation, reading Copilot's results and credits, starting and reading explanations, what gets posted, the history and statistics, the settings, the config and the command line. They run on scratch folders, with GitHub, Copilot and Claude stubbed, in under a second. The menus and windows aren't; check those by hand.
 
 ```sh
 .venv/bin/pip install -r requirements-dev.txt

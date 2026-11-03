@@ -5,6 +5,9 @@ Events (all have "event", "key" and "at", a Unix time):
   "agents" ([[label, credits]]), "tokens", "models" ([[model, credits]], the most first; model ids alone in
   older events), "model" (what it was started with: a model id, "auto", or missing), "effort" and "context"
   (its reasoning effort and context tier, missing in older events), "comments", "must_fix"
+- recheck: Copilot's verifier checked one comment again, after Claude's explanation questioned it. "status",
+  "credits", "agents", "tokens", "models", "model", "effort", "context" as in review, and "outcome" (kept, corrected,
+  dropped). Its credits count in the totals, per day, per agent and per model; it isn't a review round.
 - push: its comments were posted. "posted", "skipped"
 - approve: the PR was approved from the review window
 - discard: the review was discarded
@@ -12,6 +15,8 @@ Events (all have "event", "key" and "at", a Unix time):
 import json
 import time
 from datetime import datetime, timedelta
+
+SPENDING = ("review", "recheck")  # the events that use AI credits
 
 
 def append(path, event):
@@ -48,10 +53,10 @@ def periods(now=None):
 
 def spending(events, now=None):
     """[(label, AI credits, reviews)] for each period."""
-    reviews = [e for e in events if e["event"] == "review"]
+    spent = [e for e in events if e["event"] in SPENDING]
     return [
-        (label, sum(e.get("credits") or 0 for e in reviews if e["at"] >= start),
-         sum(1 for e in reviews if e["at"] >= start))
+        (label, sum(e.get("credits") or 0 for e in spent if e["at"] >= start),
+         sum(1 for e in spent if e["at"] >= start and e["event"] == "review"))
         for label, start in periods(now)
     ]
 
@@ -61,11 +66,11 @@ def daily(events, days=30, now=None):
     today = datetime.fromtimestamp(now or time.time()).date()
     totals = {today - timedelta(days=i): [0.0, 0] for i in range(days)}
     for e in events:
-        if e["event"] == "review":
+        if e["event"] in SPENDING:
             day = totals.get(datetime.fromtimestamp(e["at"]).date())
             if day:
                 day[0] += e.get("credits") or 0
-                day[1] += 1
+                day[1] += e["event"] == "review"
     return [(day, *totals[day]) for day in sorted(totals)]
 
 
@@ -74,7 +79,7 @@ def by_agent(events, since):
     without a per-agent breakdown, are in "Not broken down"."""
     totals, rest = {}, 0.0
     for e in events:
-        if e["event"] != "review" or e["at"] < since:
+        if e["event"] not in SPENDING or e["at"] < since:
             continue
         agents = e.get("agents") or []
         for label, credits in agents:
@@ -101,7 +106,7 @@ def by_model(events, since):
     """[(model, AI credits)] of the reviews since a time, the most expensive first."""
     totals = {}
     for e in events:
-        if e["event"] == "review" and e["at"] >= since:
+        if e["event"] in SPENDING and e["at"] >= since:
             for model, credits in review_models(e):
                 totals[model] = totals.get(model, 0) + credits
     return sorted(totals.items(), key=lambda item: -item[1])

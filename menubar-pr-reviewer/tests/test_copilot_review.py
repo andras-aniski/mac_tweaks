@@ -72,6 +72,35 @@ def test_edits_are_kept_in_the_result(tmp_path):
     assert cr.comment_text(again["comments"][0]) == "**[NITPICK]** Mine\n\nMy words."
 
 
+def test_every_subagent_that_found_a_comment_is_kept(tmp_path):
+    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [
+        dict(comment(title="merged"), sources=["tests", "code", "tests", 3, " "]),  # its own source first, once
+        dict(comment(title="older")),  # before sources: its source alone
+        dict(comment(title="none"), source=""),
+    ]}))
+    assert [c["sources"] for c in cr.read_result(str(tmp_path))["comments"]] == [["code", "tests"], ["code"], []]
+
+
+def test_read_result_keeps_the_verification(tmp_path):
+    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [
+        dict(comment(title="ok"), verification={"verdict": "confirmed", "note": "Traced it."}),
+        dict(comment(title="odd"), verification={"verdict": "maybe"}),  # not a verdict: not signed off
+        comment(title="none"),
+    ], "rejected": [{"title": "Wrong", "source": "code", "reason": "Validated upstream."}, "junk", {}]}))
+    result = cr.read_result(str(tmp_path))
+    assert [c["verification"] for c in result["comments"]] == [{"verdict": "confirmed", "note": "Traced it."},
+                                                                 None, None]
+    assert result["rejected"] == [{"title": "Wrong", "source": "code", "sources": ["code"],
+                                   "reason": "Validated upstream."}]
+
+    assert cr.signed_off(result) == 2  # what verification didn't sign off is held back
+    assert [c["title"] for c in result["comments"]] == ["ok"]
+    assert [r["title"] for r in result["rejected"]] == ["Wrong", "odd", "none"]
+    assert result["rejected"][1]["reason"].startswith("Verification didn't sign it off")
+    cr.save_result(str(tmp_path), result)
+    assert cr.read_result(str(tmp_path)) == result
+
+
 def test_read_result_explains_a_missing_result(tmp_path):
     (tmp_path / "copilot.log").write_text(
         json.dumps({"type": "assistant.message", "data": {"content": "The sandbox blocked me."}}) + "\n")
@@ -343,15 +372,53 @@ def test_prepare_checks_out_the_head_while_the_pull_ref_lags_behind(tmp_path, mo
         cr.prepare("acme/web#2", str(tmp_path / "review2"), str(clones), None)
 
 
+def test_the_checkout_has_no_symlinks(tmp_path, monkeypatch):
+    def run(*args, cwd=tmp_path):
+        return cr.subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    upstream, work = tmp_path / "upstream.git", tmp_path / "work"
+    run("init", "--quiet", "--bare", str(upstream))
+    run("init", "--quiet", str(work))
+    run("config", "user.name", "T", cwd=work)
+    run("config", "user.email", "t@example.com", cwd=work)
+    run("remote", "add", "origin", str(upstream), cwd=work)
+    (work / "link").symlink_to(tmp_path / "secret")  # a PR can add a link to anywhere
+    run("add", "link", cwd=work)
+    run("commit", "--quiet", "-m", "link", cwd=work)
+    run("push", "--quiet", "origin", "HEAD:refs/heads/master", "HEAD:refs/pull/1/head", cwd=work)
+    head = run("rev-parse", "HEAD", cwd=work)
+    clones = tmp_path / "clones"
+    run("clone", "--quiet", "--no-checkout", str(upstream), str(clones / "acme" / "web"))
+
+    def api(method, path, token, body=None, accept=None):
+        if method == "POST":
+            return {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}
+        return "diff" if accept else {"base": {"ref": "master"}, "head": {"sha": head}}
+
+    monkeypatch.setattr(cr, "api", api)
+    monkeypatch.setattr(cr, "existing_comments", lambda key, token: [])
+    monkeypatch.setattr(cr, "pr_markdown", lambda key, pr, issues, admins: "")
+    cr.prepare("acme/web#1", str(tmp_path / "review1"), str(clones), None)
+    link = tmp_path / "review1" / "checkout" / "link"
+    assert not link.is_symlink() and link.read_text() == str(tmp_path / "secret")  # its target, as text
+
+
 def test_the_prompt_leaves_out_the_subagents_that_are_off():
     full = cr.review_prompt("acme/web#1", "origin/main")
     assert all(f"- `{agent}`:" in full for agent in cr.SUBAGENTS)
     assert "{{" not in full and "acme/web#1" in full
-    prompt = cr.review_prompt("acme/web#1", "origin/main", ["prr-code", "prr-docs"])
+    assert "<!--" not in full  # the markers of the verification step
+    prompt = cr.review_prompt("acme/web#1", "origin/main", ["prr-code", "prr-docs", "prr-verify"])
     assert "- `prr-code`:" in prompt and "- `prr-docs`:" in prompt
     assert "- `prr-acceptance`:" not in prompt and "- `prr-conventions`:" not in prompt
     assert "- `MUST-FIX`:" in prompt  # other lists stay whole
-    assert len(full.splitlines()) - len(prompt.splitlines()) == len(cr.SUBAGENTS) - 2
+    assert len(full.splitlines()) - len(prompt.splitlines()) == len(cr.CHECKERS) - 2
+    assert "`verification`" in prompt or '"verification"' in prompt
+
+    unverified = cr.review_prompt("acme/web#1", "origin/main", ["prr-code"])
+    assert "prr-verify" not in unverified and "verification" not in unverified and "<!--" not in unverified
+    assert "rejected" not in unverified  # the whole step is gone, and nothing refers to it
+    assert "3. Write `result.json`" in unverified
 
 
 def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():
@@ -359,7 +426,8 @@ def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():
     for agent in cr.SUBAGENTS:
         with open(cr.os.path.join(cr.COPILOT_DIR, ".github", "agents", f"{agent}.agent.md")) as f:
             assert f"\nname: {agent}\n" in f.read()
-    assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.SUBAGENTS)
+    assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.CHECKERS)
+    assert set(pr_reviewer.ReviewWindow.VERDICTS) == set(cr.VERDICTS)
     full = cr.review_prompt("acme/web#1", "origin/main")
     assert all(f"`{source}`" in full for source in pr_reviewer.ReviewWindow.SOURCES)
 

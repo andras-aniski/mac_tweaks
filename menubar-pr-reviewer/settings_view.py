@@ -1,5 +1,5 @@
 """The Settings window: the tracked repos, how often to check, the author lists, the budget, the review model,
-effort, context and subagents, and the automation.
+effort, context and subagents, the automation, and what explanations run on.
 
 Changes apply right away: a text field when you press Return or leave it, a checkbox or a pop-up when you click it. The app
 calls update() whenever the config changes, also from outside the window (the command line, a hand edit).
@@ -15,6 +15,10 @@ from AppKit import (
     NSBezierPath,
     NSButton,
     NSColor,
+    NSControlSizeRegular,
+    NSColorSpace,
+    NSColorWell,
+    NSColorWellStyleMinimal,
     NSFont,
     NSFontAttributeName,
     NSFontWeightSemibold,
@@ -26,13 +30,17 @@ from AppKit import (
     NSTextAlignmentRight,
     NSTextField,
     NSWindow,
+    NSScroller,
+    NSScrollerStyleLegacy,
+    NSScrollView,
     NSWindowStyleMaskClosable,
+    NSWindowStyleMaskResizable,
     NSWindowStyleMaskTitled,
 )
-from Foundation import NSMakePoint, NSMakeRect, NSObject
+from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject
 
 import copilot_review
-from stats_view import FlippedView
+from stats_view import FlippedView, screen_room
 
 WIDTH = 600
 MARGIN = 20
@@ -55,6 +63,13 @@ OPTIONS = (  # config key, label, [(value, title)]: the pop-ups under Review mod
                                            ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"),
                                            ("max", "Max")]),
     ("copilot_context", "Context window", [("default", "Standard"), ("long_context", "Long context")]),
+)
+CLAUDE_OPTIONS = (  # the same, under Explanations
+    ("claude_model", "Claude model", [("default", "Claude Code default"), ("fable", "Fable"), ("opus", "Opus"),
+                                      ("sonnet", "Sonnet"), ("haiku", "Haiku")]),
+    ("claude_effort", "Thinking effort", [("low", "Low"), ("medium", "Medium"), ("high", "High"),
+                                          ("xhigh", "Extra high"), ("max", "Max")]),
+    ("claude_context", "Context window", [("auto", "1M (full)"), ("500k", "500K"), ("200k", "200K")]),
 )
 
 AUTOMATION = (
@@ -118,7 +133,8 @@ class SettingsWindow:
         """actions: the app. It has track_repo(text) and set_poll / set_wait / set_budget(text), which return an
         error message or None, set_authors(name, text), set_admins(key, text), remove_repo(key),
         set_automation(name, on), set_model(model or None), set_review_option(key, value), set_agent(name, on),
-        which returns an error message or None, and show_prompt(_)."""
+        which returns an error message or None, set_agent_color(name, rgb), set_claude_account(folder or None) and
+        show_prompt(_)."""
         self.actions = actions
         self.targets = []  # AppKit doesn't retain targets
         self.dirty = set()  # fields typed in but not committed yet: update() leaves them alone
@@ -128,8 +144,11 @@ class SettingsWindow:
         self.month_spent, self.budget_share = 0.0, None
         self.models = (None, [])  # (Copilot's default model or None, the models it offers)
         self.model_values = None  # per item of the pop-up: the model id, None for the default, "-" for a separator
+        self.accounts = []  # [(Claude config folder or None for the default, label)]
+        self.colors = {}  # the checks' colours, {agent name: rgb}
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, WIDTH, 400), NSWindowStyleMaskTitled | NSWindowStyleMaskClosable,
+            NSMakeRect(0, 0, self._width(), 400),
+            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable,
             NSBackingStoreBuffered, False,
         )
         self.window.setReleasedWhenClosed_(False)
@@ -138,11 +157,18 @@ class SettingsWindow:
         self.delegate = SettingsDelegate.alloc().init()
         self.delegate.owner = self
         self.window.setDelegate_(self.delegate)
+        # the settings scroll when the window is shorter than they are, e.g. on a small screen
         self.view = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, 400))
-        self.window.setContentView_(self.view)
+        self.scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, self._width(), 400))
+        self.scroll.setHasVerticalScroller_(True)
+        self.scroll.setAutohidesScrollers_(True)
+        self.scroll.setDrawsBackground_(False)
+        self.scroll.setDocumentView_(self.view)
+        self.window.setContentView_(self.scroll)
+        self.content_height = None  # the settings' height, as last laid out
 
         self.headings = {name: self._heading(name) for name in ("Repositories", "Pull requests", "Copilot reviews",
-                                                                 "Automation")}
+                                                                 "Automation", "Explanations")}
         self.repo_box = BoxView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH - 2 * MARGIN, REPO_ROW))
         self.view.addSubview_(self.repo_box)
         self.repo_field = NSTextField.textFieldWithString_("")
@@ -176,7 +202,7 @@ class SettingsWindow:
         for view in (self.model_label, self.model_popup, self.model_hint):
             self.view.addSubview_(view)
         self.options = {}  # config key -> (label, pop-up, values)
-        for key, text, choices in OPTIONS:
+        for key, text, choices in OPTIONS + CLAUDE_OPTIONS:
             label = _label(text + ":")
             label.setAlignment_(NSTextAlignmentRight)
             popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 160, 25), False)
@@ -196,6 +222,13 @@ class SettingsWindow:
             box = NSButton.checkboxWithTitle_target_action_(copilot_review.AGENT_LABELS[name], target, "fire:")
             self.view.addSubview_(box)
             self.agent_checks[name] = box
+        self.agent_wells = {}  # the checks' colours in the review window; Verification has none
+        for name in copilot_review.CHECKERS:
+            well = NSColorWell.colorWellWithStyle_(NSColorWellStyleMinimal)
+            well.setToolTip_(f"The colour of {copilot_review.AGENT_LABELS[name]} in the review window")
+            self._on(well, lambda name=name: self._pick_color(name))
+            self.view.addSubview_(well)
+            self.agent_wells[name] = well
         self.checks = {}
         for name, title, hint in AUTOMATION:
             target = self._target(lambda name=name: self._toggle(name))
@@ -204,7 +237,14 @@ class SettingsWindow:
             self.view.addSubview_(box)
             self.view.addSubview_(hint)
             self.checks[name] = (box, hint)
-        self.prompt_button = self._button("Review prompt…", lambda: self.actions.show_prompt(None))
+        self.account_label = _label("Account:")
+        self.account_label.setAlignment_(NSTextAlignmentRight)
+        self.account_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, CONTROL_W, 25), False)
+        self._on(self.account_popup, self._pick_account)
+        self.claude_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
+        for view in (self.account_label, self.account_popup, self.claude_hint):
+            self.view.addSubview_(view)
+        self.prompt_button = self._button("Prompts…", lambda: self.actions.show_prompt(None))
         self.close_button = self._button("Close", self.close)
 
     # building
@@ -307,19 +347,27 @@ class SettingsWindow:
             field(name)
         heading("Copilot reviews")
         field("budget")
-        for label, popup, width in [(self.model_label, self.model_popup, MODEL_W)] + [
-                (label, popup, 160) for label, popup, _ in self.options.values()]:
-            place(label, MARGIN, LABEL_W, 17)
-            label.setFrameOrigin_(NSMakePoint(MARGIN, y + 4))
-            place(popup, CONTROL_X - 3, width, 25)  # the pop-up's bezel is inset: line it up with the fields
-            y += 30
+        def popups(rows):
+            nonlocal y
+            for label, popup, width in rows:
+                place(label, MARGIN, LABEL_W, 17)
+                label.setFrameOrigin_(NSMakePoint(MARGIN, y + 4))
+                place(popup, CONTROL_X - 3, width, 25)  # the pop-up's bezel is inset: line it up with the fields
+                y += 30
+
+        popups([(self.model_label, self.model_popup, MODEL_W)]
+               + [(self.options[key][0], self.options[key][1], 160) for key, _, _ in OPTIONS])
         hint(self.model_hint, CONTROL_X, CONTROL_W)
         y += 12
         place(self.agents_label, MARGIN, LABEL_W, 17)
         self.agents_label.setFrameOrigin_(NSMakePoint(MARGIN, y + 1))
         column = CONTROL_W / 2
-        for i, box in enumerate(self.agent_checks.values()):
-            box.setFrame_(NSMakeRect(CONTROL_X + i % 2 * column, y + i // 2 * AGENT_ROW, column, 18))
+        for i, (name, box) in enumerate(self.agent_checks.items()):
+            x, row = CONTROL_X + i % 2 * column, y + i // 2 * AGENT_ROW
+            well = self.agent_wells.get(name)
+            if well:  # its colour, at the start: the checkbox moves right
+                well.setFrame_(NSMakeRect(x, row - 1, 26, 20))
+            box.setFrame_(NSMakeRect(x + 32, row, column - 32, 18))
         y += (len(self.agent_checks) + 1) // 2 * AGENT_ROW
         hint(self.agents_hint, CONTROL_X, CONTROL_W)
         y += 10
@@ -330,6 +378,11 @@ class SettingsWindow:
             y += 20
             hint(label, CONTROL_X + 20, CONTROL_W - 20)
             y += 10
+        heading("Explanations")
+        popups([(self.options[key][0], self.options[key][1], 160) for key, _, _ in CLAUDE_OPTIONS]
+               + [(self.account_label, self.account_popup, CONTROL_W + 3)])
+        hint(self.claude_hint, CONTROL_X, CONTROL_W)
+        y += 10
 
         y += 10
         button_h = self.close_button.frame().size.height
@@ -337,21 +390,41 @@ class SettingsWindow:
         close_w = self.close_button.frame().size.width
         self.close_button.setFrameOrigin_(NSMakePoint(WIDTH - MARGIN - close_w, y))
         height = y + button_h + MARGIN
-
+        self.view.setFrameSize_(NSMakeSize(WIDTH, height))
+        if height == self.content_height:
+            return  # keep the size I gave the window
+        self.content_height = height
+        # as tall as the settings, up to the screen's height: then they scroll. It can be resized up to their height.
+        width = self._width()
+        self.window.setContentMaxSize_(NSMakeSize(width, height))
+        self.window.setContentMinSize_(NSMakeSize(width, min(height, 240)))
         frame = self.window.frame()
-        new = self.window.frameRectForContentRect_(NSMakeRect(0, 0, WIDTH, height))
-        if new.size.height != frame.size.height:  # grow or shrink downwards: the title bar stays put
+        new = self.window.frameRectForContentRect_(NSMakeRect(0, 0, width, height))
+        room = screen_room(self.window)
+        new_height = min(new.size.height, room) if room else new.size.height
+        if new_height != frame.size.height:  # grow or shrink downwards: the title bar stays put
             top = frame.origin.y + frame.size.height
-            self.window.setFrame_display_(
-                NSMakeRect(frame.origin.x, top - new.size.height, new.size.width, new.size.height), True
-            )
+            self.window.setFrame_display_(NSMakeRect(frame.origin.x, top - new_height, new.size.width, new_height),
+                                          True)
+
+    @staticmethod
+    def _width():
+        """The window's width: the settings', and a scroll bar's when scroll bars take room (a mouse is attached and
+        System Settings shows them always)."""
+        style = NSScroller.preferredScrollerStyle()
+        return WIDTH + (NSScroller.scrollerWidthForControlSize_scrollerStyle_(NSControlSizeRegular, style)
+                        if style == NSScrollerStyleLegacy else 0)
 
     # showing the config
 
-    def update(self, config, repos, month_spent, budget_share=None, models=(None, [])):
+    def update(self, config, repos, month_spent, budget_share=None, models=(None, []), accounts=(), colors=None):
         """repos: [(owner/repo, status line, LED image, admins comma-separated)]. budget_share: (percentage, rgb) of the budget used.
-        models: (the model Copilot uses by default or None, the models it offers)."""
+        models: (the model Copilot uses by default or None, the models it offers).
+        accounts: the Claude logins, [(config folder or None for the default, label)].
+        colors: the checks' colours in the review window, {agent name: rgb}."""
+        self.colors = colors or {}
         self.config, self.month_spent, self.budget_share, self.models = config, month_spent, budget_share, models
+        self.accounts = list(accounts)
         if repos != self.repos:
             self.repos = repos
             self._fill_repos()
@@ -401,14 +474,20 @@ class SettingsWindow:
             popup.selectItemAtIndex_(values.index(self.config[key]))
         for name, box in self.agent_checks.items():
             box.setState_(int(name not in config["copilot_agents_off"]))
+        for name, well in self.agent_wells.items():
+            if name in self.colors:
+                well.setColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(*self.colors[name], 1.0))
         if self.errors.get("agents"):
             self.agents_hint.setAttributedStringValue_(_colored([(self.errors["agents"], NSColor.systemRedColor())]))
         else:
             self.agents_hint.setAttributedStringValue_(_colored([(
-                "They check the PR in parallel, each using its own AI credits. Untick one to skip it in the reviews "
-                "that start from now on.", None)]))
+                "The checks run in parallel, then Verification checks their findings against the code: only what it "
+                "signs off reaches you. Each uses its own AI credits. Untick one to skip it in the reviews that start "
+                "from now on. Click a colour to change how the comments a check found are marked in the review "
+                "window.", None)]))
         for name, (box, _) in self.checks.items():
             box.setState_(int(automation[name]))
+        self._fill_accounts()
         self.repo_error_label.setStringValue_(self.repo_error or "")
         self._layout()
 
@@ -433,6 +512,21 @@ class SettingsWindow:
         self.model_hint.setStringValue_(
             "Used by the reviews that start from now on, for the orchestrator and its agents. Copilot default: the "
             "model set in Copilot CLI (/model). Long context is priced higher on the models that have it."
+        )
+
+    def _fill_accounts(self):
+        current = self.config.get("claude_account")
+        accounts = self.accounts or [(None, "~/.claude")]
+        if current and current not in [a for a, _ in accounts]:
+            accounts.append((current, f"{current} · not found"))  # gone: keep showing what's saved
+        self.account_values = [a for a, _ in accounts]
+        self.account_popup.removeAllItems()
+        self.account_popup.addItemsWithTitles_([label for _, label in accounts])
+        self.account_popup.selectItemAtIndex_(self.account_values.index(current))
+        self.claude_hint.setStringValue_(
+            "Explain, on a comment in the review window, runs Claude Code on this login's subscription, not on AI "
+            "credits. To add a login, sign in once with CLAUDE_CONFIG_DIR=~/.claude-<name> claude. The models all "
+            "have a 1M context; a smaller one sums up sooner."
         )
 
     # actions
@@ -495,6 +589,14 @@ class SettingsWindow:
         _, popup, values = self.options[key]
         self.actions.set_review_option(key, values[popup.indexOfSelectedItem()])
         self._refresh()
+
+    def _pick_account(self):
+        self.actions.set_claude_account(self.account_values[self.account_popup.indexOfSelectedItem()])
+        self._refresh()
+
+    def _pick_color(self, name):
+        rgb = self.agent_wells[name].color().colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())
+        self.actions.set_agent_color(name, (rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()))
 
     def _pick_model(self):
         self.actions.set_model(self.model_values[self.model_popup.indexOfSelectedItem()])

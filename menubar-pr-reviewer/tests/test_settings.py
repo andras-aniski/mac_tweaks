@@ -137,9 +137,20 @@ def test_reviews_start_with_the_chosen_model_effort_context_and_subagents(app, m
     app._start_review(key(1))
     assert {k: started[0][k] for k in ("model", "effort", "context", "agents")} == {
         "model": "claude-opus-5.5", "effort": "high", "context": "long_context",
-        "agents": ["prr-acceptance", "prr-docs", "prr-code", "prr-tests", "prr-simplicity"]}
+        "agents": ["prr-acceptance", "prr-docs", "prr-code", "prr-tests", "prr-simplicity", "prr-verify"]}
     job = app.state["reviews"][key(1)]
     assert (job["model"], job["effort"], job["context"]) == ("claude-opus-5.5", "high", "long_context")
+    assert job["verified"]  # only what verification signs off will reach me
+
+
+def test_without_verification_the_comments_are_not_held_back(app, monkeypatch):
+    monkeypatch.setattr(m.copilot_review, "prepare", lambda key, workdir, clones, token, admins: {"base": "main"})
+    monkeypatch.setattr(m.copilot_review, "start", lambda *a, **kw: None)
+    monkeypatch.setattr(app, "_review_started", lambda *a: None)
+    load(app, make_pr(1))
+    app.set_agent("prr-verify", False)
+    app._start_review(key(1))
+    assert app.state["reviews"][key(1)]["verified"] is False
 
 
 def test_set_model(app):
@@ -149,12 +160,33 @@ def test_set_model(app):
     assert "copilot_model" not in m.load_config()
 
 
-def test_subagents_can_be_turned_off_but_not_all(app):
-    *rest, last = m.copilot_review.SUBAGENTS
-    for agent in rest:
+def test_subagents_can_be_turned_off_but_not_every_check(app):
+    *rest, last = m.copilot_review.CHECKERS
+    for agent in rest + ["prr-verify"]:
         assert app.set_agent(agent, False) is None
     assert m.review_agents(m.load_config()) == [last]
-    assert app.set_agent(last, False) == "At least one subagent has to run."
+    assert app.set_agent(last, False) == "At least one check has to run."  # Verification would have nothing to do
     assert m.review_agents(m.load_config()) == [last]
     assert app.set_agent(rest[0], True) is None and app.set_agent(rest[0], True) is None
-    assert m.load_config()["copilot_agents_off"] == rest[1:]
+    assert m.load_config()["copilot_agents_off"] == rest[1:] + ["prr-verify"]
+
+
+def test_a_window_taller_than_its_screen_shrinks_from_the_bottom(monkeypatch):
+    import stats_view
+
+    class Window:
+        def __init__(self, height):
+            self.rect = m.NSMakeRect(100, 50, 600, height)
+
+        def frame(self):
+            return self.rect
+
+        def setFrame_display_(self, rect, display):
+            self.rect = rect
+
+    monkeypatch.setattr(stats_view, "screen_room", lambda window: 800)
+    tall, short = Window(1250), Window(500)
+    for window in (tall, short):
+        stats_view.fit_on_screen(window)
+    assert (tall.rect.size.height, tall.rect.origin.y + tall.rect.size.height) == (800, 1300)  # its top stays
+    assert short.rect.size.height == 500

@@ -28,6 +28,7 @@ from AppKit import (
     NSMutableParagraphStyle,
     NSParagraphStyleAttributeName,
     NSPopUpButton,
+    NSScreen,
     NSScrollView,
     NSTextField,
     NSTextView,
@@ -239,6 +240,26 @@ class BarsView(NSView):
             value.drawAtPoint_(NSMakePoint(self.LABEL_W + w + 8, y + (self.ROW - value.size().height) / 2))
 
 
+SCREEN_MARGIN = 16  # kept free above and below a window that has to shrink to fit
+
+
+def screen_room(window):
+    """The height a window's frame can have on its screen, or the main one: the visible frame, without the menu bar
+    and the Dock, less a margin."""
+    screen = window.screen() or NSScreen.mainScreen()
+    return screen.visibleFrame().size.height - 2 * SCREEN_MARGIN if screen else None
+
+
+def fit_on_screen(window):
+    """Shrink a window that's taller than its screen, keeping its top, so its bottom (and its buttons) stay in
+    reach. Windows that fit are left alone."""
+    room = screen_room(window)
+    frame = window.frame()
+    if room and frame.size.height > room:
+        top = frame.origin.y + frame.size.height
+        window.setFrame_display_(NSMakeRect(frame.origin.x, top - room, frame.size.width, room), True)
+
+
 class FlippedView(NSView):
     def isFlipped(self):
         return True
@@ -441,6 +462,7 @@ class StatsWindow:
 
     def show(self):
         if not self.window.isVisible():
+            fit_on_screen(self.window)
             self.window.center()
         NSApp.activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)

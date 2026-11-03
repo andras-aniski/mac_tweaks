@@ -15,6 +15,8 @@ Read the changed files in full, and the nearby unchanged code that does the same
 
 Report a finding only when you can show all of these: the PR adds or worsens the complexity; the simpler form matches how the surrounding code is done; it keeps the same behaviour; and what it deletes or reframes. Never propose removing a guard at a real trust boundary (user input, network, storage, public APIs), and don't propose another thin abstraction as the fix. If nothing meaningful can be cut, report no findings.
 
+**Facts only.** Every finding must rest on what you read in the files, and say where: the file and line of the code, the doc, or the acceptance criterion. Never invent or assume an API, prop, file, behaviour, test, doc or convention: open it, and check it exists and does what you say. Claim no more than the evidence shows: name the exact scope (this function, these two stories, not "the codebase"), and don't call something duplicated, redundant, unused, untested or broken unless you compared, searched or traced it. When the impact depends on something you didn't check, say so, lower the level, or make it a `QUESTION`; when you're not sure there's a problem at all, leave it out. A missed finding costs less than a wrong or overstated one.
+
 Reply with JSON only:
 
 ```json

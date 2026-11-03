@@ -20,6 +20,7 @@ import objc
 import rumps
 
 import banner
+import claude_explain
 import copilot_review
 import history
 import settings_view
@@ -36,15 +37,24 @@ from AppKit import (
     NSBeep,
     NSButton,
     NSColor,
+    NSComboButton,
+    NSComboButtonStyleSplit,
     NSControlSizeSmall,
     NSFont,
     NSFontAttributeName,
+    NSFontManager,
+    NSEventModifierFlagCommand,
+    NSEventModifierFlagControl,
+    NSEventModifierFlagOption,
+    NSEventModifierFlagShift,
+    NSEventTypeKeyDown,
     NSFontWeightSemibold,
     NSForegroundColorAttributeName,
     NSGradient,
     NSImage,
     NSImageSymbolConfiguration,
     NSImageView,
+    NSItalicFontMask,
     NSLineBreakByTruncatingHead,
     NSLineBreakByTruncatingTail,
     NSMenu,
@@ -65,12 +75,14 @@ from AppKit import (
     NSTextAttachment,
     NSTextBlock,
     NSTextBlockAbsoluteValueType,
+    NSTextBlockBorder,
     NSTextBlockMargin,
     NSTextBlockPadding,
     NSTextBlockPercentageValueType,
     NSTextBlockWidth,
     NSTextTab,
     NSTextField,
+    NSText,
     NSTextView,
     NSTrackingActiveAlways,
     NSTrackingArea,
@@ -84,6 +96,7 @@ from AppKit import (
     NSViewMinYMargin,
     NSViewWidthSizable,
     NSWindow,
+    NSWindowBelow,
     NSWindowStyleMaskClosable,
     NSWindowStyleMaskResizable,
     NSWindowStyleMaskTitled,
@@ -93,8 +106,12 @@ from PyObjCTools import AppHelper
 
 DEFAULT_POLL_MINUTES = 15
 AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "push": False, "approve": False}
-REVIEW_DEFAULTS = {"copilot_effort": "medium", "copilot_context": "long_context"}  # what reviews run with
-REVIEW_CHOICES = {"copilot_effort": copilot_review.EFFORTS, "copilot_context": copilot_review.CONTEXTS}
+# what reviews and explanations run with
+REVIEW_DEFAULTS = {"copilot_effort": "medium", "copilot_context": "long_context",
+                   "claude_model": "default", "claude_effort": "medium", "claude_context": "auto"}
+REVIEW_CHOICES = {"copilot_effort": copilot_review.EFFORTS, "copilot_context": copilot_review.CONTEXTS,
+                  "claude_model": claude_explain.MODELS, "claude_effort": claude_explain.EFFORTS,
+                  "claude_context": claude_explain.CONTEXTS}
 RETRY_SECONDS = 120
 SUBMITTED_SECONDS = 10 * 60  # how long a review I submitted overrides GitHub's data that doesn't have it yet
 CLOCK_SKEW = 60  # between this Mac and GitHub
@@ -111,6 +128,32 @@ RED = (1.00, 0.27, 0.23)
 GRAY = (0.56, 0.56, 0.58)
 BLUE = (0.25, 0.55, 1.00)
 AMBER = (0.98, 0.70, 0.10)
+
+AGENT_COLORS = {  # the checks' colours by default, in the review window; each can be changed in Settings
+    "prr-acceptance": "#30B0C7",  # teal
+    "prr-docs": "#AF52DE",  # purple
+    "prr-code": "#5E5CE6",  # indigo
+    "prr-tests": "#34C759",  # green
+    "prr-simplicity": "#A2845E",  # brown
+    "prr-conventions": "#D4A72C",  # ochre
+}
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def hex_rgb(value):
+    """"#5E5CE6" -> (0.37, 0.36, 0.9)"""
+    return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def rgb_hex(rgb):
+    return "#" + "".join(f"{round(max(0.0, min(1.0, c)) * 255):02X}" for c in rgb)
+
+
+def agent_colors(config):
+    """{source name ("code"): rgb} of each check, with the colours picked in Settings."""
+    picked = config.get("copilot_agent_colors") or {}
+    return {name.removeprefix("prr-"): hex_rgb(picked.get(name, default)) for name, default in AGENT_COLORS.items()}
+
 
 SEVERITY_COLORS = {  # the comment levels of copilot_review.SEVERITIES
     "MUST-FIX": RED,
@@ -451,20 +494,41 @@ class RichText:
         self.text.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(s, attrs))
         return self
 
-    def markdown(self, s):
-        """**bold**, `code` and fenced code blocks."""
+    def markdown(self, s, color=None, style=None, small=False):
+        """**bold**, *italic*, `code` and fenced code blocks; in a colour, a paragraph style, or small, if given."""
+        body = self.small if small else self.body
+        bold = NSFont.systemFontOfSize_weight_(body.pointSize(), NSFontWeightSemibold)
+        code = NSFont.monospacedSystemFontOfSize_weight_(body.pointSize() - 1, 0)
         for i, part in enumerate(re.split(r"```[^\n]*\n?", s)):
             if i % 2:
-                self.add(part, self.code)
+                self.add(part, code, color, style)
                 continue
-            for token in re.split(r"(\*\*[^*\n]+\*\*|`[^`\n]+`)", part):
+            # an italic's stars hug its text, so `a * b * c` stays as it is
+            for token in re.split(r"(\*\*[^*\n]+\*\*|`[^`\n]+`|(?<![\w*])\*[^*\s](?:[^*\n]*[^*\s])?\*(?![\w*]))", part):
                 if token.startswith("**") and token.endswith("**") and len(token) > 4:
-                    self.add(token[2:-2], self.bold)
+                    self.add(token[2:-2], bold, color, style)
+                elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+                    italic = NSFontManager.sharedFontManager().convertFont_toHaveTrait_(body, NSItalicFontMask)
+                    self.add(token[1:-1], italic, color, style)
                 elif token.startswith("`") and token.endswith("`") and len(token) > 2:
-                    self.add(token[1:-1], self.code)
+                    self.add(token[1:-1], code, color, style)
                 elif token:
-                    self.add(token)
+                    self.add(token, body, color, style)
         return self
+
+    def callout(self, label, s, rgb):
+        """A paragraph on a tint of rgb: label in that colour, then the Markdown text."""
+        block = NSTextBlock.alloc().init()
+        block.setValue_type_forDimension_(100, NSTextBlockPercentageValueType, NSTextBlockWidth)
+        block.setBackgroundColor_(color(rgb).colorWithAlphaComponent_(0.16))
+        block.setBorderColor_(color(rgb))
+        block.setWidth_type_forLayer_edge_(3, NSTextBlockAbsoluteValueType, NSTextBlockBorder, NSMinXEdge)
+        for edge, width in ((NSMinXEdge, 8), (NSMaxXEdge, 8), (NSMinYEdge, 6), (NSMaxYEdge, 6)):
+            block.setWidth_type_forLayer_edge_(width, NSTextBlockAbsoluteValueType, NSTextBlockPadding, edge)
+        style = NSMutableParagraphStyle.alloc().init()
+        style.setTextBlocks_([block])
+        self.add(label, self.bold, color(rgb), style)
+        return self.markdown(s.strip() + "\n", None, style)
 
     def excerpt(self, rows, line):
         """The code a comment is about, as GitHub shows it: rows from copilot_review.diff_excerpt, added ones green,
@@ -495,9 +559,32 @@ class RichText:
         return self
 
 
-def text_block(text, x, y, width):
-    """A read-only, selectable text view sized to its text."""
-    view = NSTextView.alloc().initWithFrame_(NSMakeRect(x, y, width, 10))
+class ClickableTextView(NSTextView):
+    """A read-only text view that also reports a plain click, but not a drag that selects text: on_click."""
+
+    def mouseDown_(self, event):
+        objc.super(ClickableTextView, self).mouseDown_(event)  # returns once the mouse is up
+        callback = getattr(self, "on_click", None)
+        if callback and self.selectedRange().length == 0:
+            AppHelper.callAfter(callback)  # it may rebuild the rows: not while this view handles the click
+
+
+class RowsView(stats_view.FlippedView):
+    """The review window's rows. A click between their texts selects the comment it's in: rows is
+    [(top, bottom, callback)]."""
+
+    def mouseDown_(self, event):
+        y = self.convertPoint_fromView_(event.locationInWindow(), None).y
+        for top, bottom, callback in getattr(self, "rows", ()):
+            if top <= y < bottom:
+                AppHelper.callAfter(callback)
+                return
+
+
+def text_block(text, x, y, width, on_click=None):
+    """A read-only, selectable text view sized to its text. on_click: called on a plain click in it."""
+    view = ClickableTextView.alloc().initWithFrame_(NSMakeRect(x, y, width, 10))
+    view.on_click = on_click
     view.setEditable_(False)
     view.setDrawsBackground_(False)
     view.setTextContainerInset_(NSMakeSize(0, 0))
@@ -509,24 +596,55 @@ def text_block(text, x, y, width):
     return view
 
 
+class ReturnWindow(NSWindow):
+    """A window where Return calls on_return(), unless a field being edited takes it; on_return returns whether it
+    did something. Like a default button, for a control that can't be one."""
+
+    def performKeyEquivalent_(self, event):
+        handler = getattr(self, "on_return", None)
+        if (handler and event.type() == NSEventTypeKeyDown and event.keyCode() in (36, 76)  # Return, Enter
+                and not event.modifierFlags() & (NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                                 | NSEventModifierFlagControl | NSEventModifierFlagShift)):
+            responder = self.firstResponder()
+            editing = responder is not None and responder.isKindOfClass_(NSText) and responder.isEditable()
+            if not editing and handler():
+                return True
+        return objc.super(ReturnWindow, self).performKeyEquivalent_(event)
+
+
+class SelectedView(stats_view.FlippedView):
+    def drawRect_(self, rect):
+        NSColor.controlAccentColor().colorWithAlphaComponent_(0.12).set()
+        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(self.bounds(), 6, 6).fill()
+
+
 class ReviewWindow:
     """The comments a Copilot review is about to push, each with a checkbox, and the AI credits it used.
 
     Each comment, and the summary when it can be pushed, has an Edit link: it turns into fields with the Markdown,
     and Save keeps the change in the result.
 
+    Each comment also has an Explain link: it opens a pane at the right with Claude's explanation of the comment,
+    started on the first click and kept for the next ones.
+
     actions: {"push": fn(comments, summary or None) or None (no Push button), "approve": fn, "discard": fn,
-              "open": fn, "session": fn or None, "save": fn(result), after an edit}
+              "open": fn, "session": fn or None, "save": fn(result), after an edit,
+              "explain": fn(comment), "stop_explain": fn(comment), "explanation": fn(comment) -> dict, see
+              PRReviewerApp.explanation}
     code: {(path, line): rows}, the code each comment is about, from copilot_review.code_excerpts
     """
 
     WIDTH, HEIGHT = 760, 600
+    PANE_W = 480
     SOURCES = {"acceptance": "Acceptance criteria", "docs": "Docs alignment", "code": "Technical correctness",
                "tests": "Test coverage", "simplicity": "Simplicity", "conventions": "Repo conventions"}
+    VERDICTS = {"confirmed": "verified", "corrected": "corrected in verification",
+                "question": "made a question in verification"}
 
     def __init__(self, key, pr, result, fresh, skipped, inline, aic, actions, stale=False, summary_new=True,
-                 code=None):
+                 code=None, colors=None):
         self.targets = []  # the buttons' targets: NSButton doesn't retain them
+        self.colors = colors or {}  # source name -> rgb: the checks' colours
         self.row_targets = []  # the same for the buttons in the rows, which are made again on each change
         self.actions = actions
         self.result = result
@@ -537,23 +655,31 @@ class ReviewWindow:
         self.editing = {}  # what's being edited, by index (None: the summary): its draft {"severity", "title", "body"}
         self.editors = {}  # the same, the fields of the drafts on screen
         self.focus = False  # the index whose editor gets the keyboard once it's shown
-        # what Push posts: every comment, ticked to start with; the summary, as the review's text, only if ticked
-        self.picked = [True] * len(fresh)
+        # what Push posts: every comment, ticked to start with, but the ones Claude's explanation found overstated or
+        # wrong; the summary, as the review's text, only if ticked
+        self.doubted = {c["id"] for c in fresh if self._doubtful(c)}  # those, as last seen
+        self.picked = [c["id"] not in self.doubted for c in fresh]
         self.summary_new = summary_new
         self.summary_pushable = bool(self.summary) and summary_new and bool(actions.get("push"))
         self.summary_picked = False
-        self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, self.WIDTH, self.HEIGHT),
+        # the comments on the left; the explanation pane at the right of them, always there
+        full = self.WIDTH + (self.PANE_W if actions.get("explain") else 0)
+        self.window = ReturnWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, full, self.HEIGHT),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable,
             NSBackingStoreBuffered,
             False,
         )
         self.window.setReleasedWhenClosed_(False)
         self.window.setTitle_(f"Review of {key}")
-        self.window.setContentMinSize_(NSMakeSize(self.WIDTH, 360))
-        self.window.setContentMaxSize_(NSMakeSize(self.WIDTH, 4000))  # fixed width: the rows are laid out for it
-        view = self.window.contentView()
+        self.window.setContentMinSize_(NSMakeSize(full, 360))
+        self.window.setContentMaxSize_(NSMakeSize(full, 4000))  # fixed width: the rows are laid out for it
         w, h = self.WIDTH, self.HEIGHT
+        view = self.main = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+        view.setAutoresizingMask_(NSViewHeightSizable | NSViewMaxXMargin)
+        self.window.contentView().addSubview_(view)
+        self.pane = None  # its views
+        self.explaining = None  # the comment the pane shows: the one last clicked
 
         # the PR's title, and a link to it on GitHub at the end of the line
         link = self._link("Open on GitHub ↗", partial(self._fire, "open"), self.targets)
@@ -587,16 +713,16 @@ class ReviewWindow:
         for title, action in (("Push", "push"), ("Approve", "approve"), ("Close", "close")):
             if action == "push" and not actions.get("push"):
                 continue
-            button = self._button(title, action)
+            button = self._push_button() if action == "push" else self._button(title, action)
             button.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxYMargin)
             view.addSubview_(button)
             self.right.append(button)
-            if action == "push":
-                button.setKeyEquivalent_("\r")  # Approve never is: no approving with Return
-                self.push_button = button
             if action == "approve":
                 self.approve_button = button
         if actions.get("push"):
+            # Return pushes, as it did before Push got its menu: a combo button has no key equivalent, and AppKit
+            # clears the one of a default button you can't see. Approve never has one: no approving with Return.
+            self.window.on_return = self._return_pressed
             self._update_push()  # its title says what it posts
         else:
             self._layout_right()
@@ -609,33 +735,60 @@ class ReviewWindow:
             button.setAutoresizingMask_(NSViewMaxXMargin | NSViewMaxYMargin)
             view.addSubview_(button)
             x += button.frame().size.width + 8
+        if actions.get("explain"):
+            self._build_pane()
+            self._fill_pane()
 
     def _rows(self):
         """The summary, one row per comment with its checkbox, and the AI credits."""
         width = self.scroll.contentSize().width
-        doc = stats_view.FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, width, 100))
+        doc = RowsView.alloc().initWithFrame_(NSMakeRect(0, 0, width, 100))
+        doc.rows = []
         pad, indent = 12, 34
         y = pad
         secondary = NSColor.secondaryLabelColor()
         skipped, inline, aic = self.skipped, self.inline, self.aic
         self.row_targets, self.editors = [], {}
         editable = bool(self.actions.get("push"))
+        explains = bool(self.actions.get("explain"))
 
-        def block(text, x, right=0):
+        def block(text, x, right=0, on_click=None):
             nonlocal y
-            view = text_block(text.text, x, y, width - x - pad - right)
+            view = text_block(text.text, x, y, width - x - pad - right, on_click)
             doc.addSubview_(view)
             y += view.frame().size.height
 
-        def edit_link(index):
-            """Edit, at the end of the row's first line; returns the room it takes."""
-            if not editable:
-                return 0
-            link = self._link("Edit", partial(AppHelper.callAfter, self._edit, index), self.row_targets)
-            link_w = link.frame().size.width
-            link.setFrameOrigin_(NSMakePoint(width - pad - link_w, y - 1))
-            doc.addSubview_(link)
-            return link_w + 8
+        def row_links(index):
+            """Explain and Edit, at the end of the row's first line; returns the room they take."""
+            links = []
+            if index is not None and self.actions.get("explain"):
+                c = self.comments[index]
+                status = self.actions["explanation"](c)["status"]
+                title = {"preparing": "Explaining…", "running": "Explaining…", "done": "Explanation"}.get(status,
+                                                                                                         "Explain")
+                links.append((title, partial(AppHelper.callAfter, self.show_explanation, c)))
+            if editable:
+                links.append(("Edit", partial(AppHelper.callAfter, self._edit, index)))
+            right = width - pad
+            for title, callback in reversed(links):  # right to left: Edit at the end
+                link = self._link(title, callback, self.row_targets)
+                right -= link.frame().size.width
+                link.setFrameOrigin_(NSMakePoint(right, y - 1))
+                doc.addSubview_(link)
+                right -= 14
+            return width - pad - right - 6 if links else 0
+
+        def select(c):
+            """What a click on the comment does: show it in the explanation pane."""
+            return partial(self.show_explanation, c) if explains else None
+
+        def row_done(c, top):
+            """The comment's row ends here: a click anywhere in it selects it, and the one selected is tinted."""
+            if explains:
+                doc.rows.append((top - 6, y + 6, select(c)))
+            if c is self.explaining:
+                view = SelectedView.alloc().initWithFrame_(NSMakeRect(4, top - 6, width - 8, y - top + 12))
+                doc.addSubview_positioned_relativeTo_(view, NSWindowBelow, None)
 
         def editor(index, heading):
             """The draft's fields: the level and the title for a comment, then the Markdown, then Cancel and Save."""
@@ -714,7 +867,7 @@ class ReviewWindow:
                 if None in self.editing:
                     editor(None, heading)
                 else:
-                    right = edit_link(None)
+                    right = row_links(None)
                     block(heading.add("\n").markdown(self.summary), indent, right)
             else:
                 note = "" if self.summary_new else "  ·  already on the PR"
@@ -727,27 +880,42 @@ class ReviewWindow:
               .add("" if self.comments else "None: there is nothing to push.\n", None, secondary), pad)
         for i, c in enumerate(self.comments):
             y += 12
+            top = y
             checkbox(i, self.picked[i])
-            where = [c["path"] + (f':{c["line"]}' if c["line"] else "") if c["path"] else "General comment"]
-            if c.get("source"):
-                where.append(self.SOURCES.get(c["source"], c["source"]))
-            if c["path"] and not any(c is d for d in inline):
-                where.append("goes in the review's text: the line isn't in the diff")
-            if c.get("edited"):
-                where.append("edited")
+            extra = ["goes in the review's text: the line isn't in the diff"] \
+                if c["path"] and not any(c is d for d in inline) else []
             code = self.code.get((c["path"], c["line"]))
             if i in self.editing:
-                heading = RichText().add("  ·  ".join(where), RichText().small, secondary)
+                heading = self._add_where(RichText(), c, extra)
                 editor(i, heading.add("\n").excerpt(code, c["line"]) if code else heading)
+                row_done(c, top)
                 continue
-            right = edit_link(i)
-            text = RichText()
-            text.add(f'[{c["severity"]}]', text.bold, color(SEVERITY_COLORS[c["severity"]]))
-            text.add(f' {c["title"]}\n' if c["title"] else "\n", text.bold)
-            text.add("  ·  ".join(where) + "\n", text.small, secondary)
+            right = row_links(i)
+            text = self._add_where(self._heading(c), c, extra)
+            if explains:
+                info = self.actions["explanation"](c)
+                self._add_mark(text, info)
+                concern = self._concern(info)
+                if concern:  # the reason, right under its mark
+                    text.add("\nConcern: ", NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold),
+                             color(concern[1]))
+                    text.markdown(concern[0], color(concern[1]), small=True)
+            text.add("\n")
             if code:
                 text.excerpt(code, c["line"])
-            block(text.markdown(c["body"]), indent, right)
+            block(self._verification_note(text.markdown(c["body"]), c), indent, right, on_click=select(c))
+            row_done(c, top)
+
+        rejected = self.result.get("rejected") or []
+        if rejected:  # what verification turned down: not pushed, but worth knowing why
+            y += 18
+            text = RichText().add(f"Dropped in verification ({len(rejected)})\n", RichText().bold)
+            for i, r in enumerate(rejected):
+                text.add(("\n" if i else "") + (r["title"] or "Untitled finding"), RichText().bold)
+                self._add_sources(text, r.get("sources") or ([r["source"]] if r.get("source") else []))
+                text.add("\n")
+                text.add(r["reason"] + "\n", RichText().small, secondary)
+            block(text, pad)
 
         y += 18
         table = NSMutableParagraphStyle.alloc().init()  # the AI credits, in a column
@@ -761,6 +929,312 @@ class ReviewWindow:
         block(credits, pad)
         doc.setFrameSize_(NSMakeSize(width, y + pad))
         return doc
+
+    def _add_where(self, text, c, extra=None):
+        """Where the comment is, the checks that found it, each in its colour, and what happened to it since."""
+        small, secondary = RichText().small, NSColor.secondaryLabelColor()
+        text.add(c["path"] + (f':{c["line"]}' if c["line"] else "") if c["path"] else "General comment", small,
+                 secondary)
+        self._add_sources(text, c.get("sources") or ([c["source"]] if c.get("source") else []))
+        verdict = (c.get("verification") or {}).get("verdict")
+        for item in ([self.VERDICTS[verdict]] if verdict else []) + (["edited"] if c.get("edited") else []) + (extra or []):
+            text.add("  ·  " + item, small, secondary)
+        return text
+
+    def _add_sources(self, text, sources):
+        """The checks, by name, each in its colour from Settings: "  ·  Technical correctness, Test coverage"."""
+        small, secondary = RichText().small, NSColor.secondaryLabelColor()
+        bold = NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold)
+        for i, source in enumerate(sources):
+            text.add(", " if i else "  ·  ", small, secondary)
+            rgb = self.colors.get(source)
+            text.add(self.SOURCES.get(source, source).replace(" ", "\u00a0"), bold if rgb else small,
+                     color(rgb) if rgb else secondary)
+        return text
+
+    def set_colors(self, colors):
+        """The checks' colours changed in Settings."""
+        self.colors = colors
+        self._rebuild()
+        if self.pane is not None:
+            self._fill_pane(scroll=False)
+
+    def _verification_note(self, text, c):
+        """Under the comment: what verification checked, or changed."""
+        note = (c.get("verification") or {}).get("note")
+        if note:
+            text.add(f"\n{self.VERDICTS[c['verification']['verdict']].capitalize()}: ", RichText().small,
+                     NSColor.secondaryLabelColor())
+            text.add(note, RichText().small, NSColor.secondaryLabelColor())
+        return text
+
+    @staticmethod
+    def _heading(c):
+        """[LEVEL] Title, on a line."""
+        text = RichText()
+        text.add(f'[{c["severity"]}]', text.bold, color(SEVERITY_COLORS[c["severity"]]))
+        return text.add(f' {c["title"]}\n' if c["title"] else "\n", text.bold)
+
+    # the explanation pane
+
+    def show_explanation(self, c):
+        """Show the comment's explanation in the pane, and start one if it has none yet. A click on the comment,
+        or its Explain link, does this."""
+        if self.actions["explanation"](c)["status"] is None:
+            self.actions["explain"](c)
+        changed, self.explaining = self.explaining is not c, c
+        if changed:
+            self.recheck_error = None
+        self._fill_pane(scroll=changed)
+        if changed:
+            self._rebuild()  # the tint moves to it
+
+    def _doubtful(self, c):
+        """Claude's current explanation of the comment says it's partly correct (e.g. overstated) or incorrect."""
+        if not self.actions.get("explanation"):
+            return False
+        info = self.actions["explanation"](c)
+        return info["status"] == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
+
+    def explanation_changed(self):
+        """An explanation of this review started, finished or failed. One that now finds its comment overstated or
+        wrong unticks it, once: tick it again to push it anyway."""
+        for i, c in enumerate(self.comments):
+            doubtful = self._doubtful(c)
+            if doubtful and c["id"] not in self.doubted:
+                self.picked[i] = False
+            (self.doubted.add if doubtful else self.doubted.discard)(c["id"])
+        self._rebuild()  # the links' titles, the marks and the ticks
+        if self.pane is not None:
+            self._fill_pane(scroll=False)
+
+    def tick(self):
+        """Every second: how long the explanation, or the re-check, has been running."""
+        if self.explaining is not None:
+            info = self.actions["explanation"](self.explaining)
+            if info["status"] in ("preparing", "running"):
+                self.pane["meta"].setStringValue_(info["meta"])
+            if (info["recheck"] or {}).get("status") in ("preparing", "running"):
+                self._fill_pane(scroll=False)
+
+    def _build_pane(self):
+        """The explanation pane, at the right of the comments."""
+        h = self.window.contentView().frame().size.height
+        pw = self.PANE_W
+        view = NSView.alloc().initWithFrame_(NSMakeRect(self.WIDTH, 0, pw, h))
+        view.setAutoresizingMask_(NSViewHeightSizable)
+        title = NSTextField.labelWithString_("Explanation")
+        title.setFont_(NSFont.systemFontOfSize_weight_(15, NSFontWeightSemibold))
+        title.setFrame_(NSMakeRect(0, h - 38, pw - 20, 20))
+        title.setAutoresizingMask_(NSViewMinYMargin)
+        meta = NSTextField.labelWithString_("")
+        meta.setTextColor_(NSColor.secondaryLabelColor())
+        meta.setLineBreakMode_(NSLineBreakByTruncatingTail)
+        meta.setFrame_(NSMakeRect(0, h - 60, pw - 20, 18))
+        meta.setAutoresizingMask_(NSViewMinYMargin)
+        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 56, pw - 20, h - 128))
+        scroll.setHasVerticalScroller_(True)
+        scroll.setBorderType_(NSBezelBorder)
+        scroll.setAutoresizingMask_(NSViewHeightSizable)
+        size = scroll.contentSize()
+        text = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, size.width, size.height))
+        text.setEditable_(False)  # selectable, to copy from
+        text.setAutoresizingMask_(NSViewWidthSizable)
+        text.setTextContainerInset_(NSMakeSize(10, 10))
+        scroll.setDocumentView_(text)
+        target = ButtonTarget.alloc().init()
+        target.callback = self._again
+        self.targets.append(target)
+        again = NSButton.buttonWithTitle_target_action_("Explain again", target, "fire:")
+        again.setBezelStyle_(NSBezelStyleRounded)
+        again.setFrameOrigin_(NSMakePoint(0, 14))
+        again.setAutoresizingMask_(NSViewMaxYMargin)
+        target = ButtonTarget.alloc().init()
+        target.callback = self._recheck
+        self.targets.append(target)
+        recheck = NSButton.buttonWithTitle_target_action_("Re-check with Copilot", target, "fire:")
+        recheck.setBezelStyle_(NSBezelStyleRounded)
+        recheck.sizeToFit()
+        recheck.setFrameOrigin_(NSMakePoint(pw - 20 - recheck.frame().size.width, 14))
+        recheck.setAutoresizingMask_(NSViewMaxYMargin)
+        target = ButtonTarget.alloc().init()
+        target.callback = self._explain_all
+        self.targets.append(target)
+        explain_all = NSButton.buttonWithTitle_target_action_("Explain all", target, "fire:")
+        explain_all.setBezelStyle_(NSBezelStyleRounded)
+        explain_all.setAutoresizingMask_(NSViewMinYMargin)
+        for v in (title, meta, scroll, again, recheck, explain_all):
+            view.addSubview_(v)
+        self.window.contentView().addSubview_(view)
+        self.pane = {"view": view, "meta": meta, "text": text, "again": again, "recheck": recheck,
+                     "explain_all": explain_all}
+        self.recheck_error = None  # why the last Re-check click didn't start one
+
+    def _unexplained(self):
+        """The comments Explain all explains: never explained, failed, edited since, or without a verdict. Not the
+        ones being explained, nor the current ones."""
+        def needs(info):
+            return (info["status"] in (None, "failed")
+                    or info["status"] == "done" and (info["stale"] or not info["verdict"]))
+        return [c for c in self.comments if needs(self.actions["explanation"](c))]
+
+    def _explain_all(self):
+        for c in self._unexplained():
+            self.actions["explain"](c)
+        if self.explaining is None and self.comments:
+            self.explaining = self.comments[0]  # something to watch
+        self.explanation_changed()
+
+    def _layout_explain_all(self):
+        """Explain all, at the right of the pane's title, with how many it would explain; greyed out at none."""
+        button, n = self.pane["explain_all"], len(self._unexplained())
+        button.setTitle_(f"Explain all ({n})" if n else "Explain all")
+        button.setEnabled_(n > 0)
+        button.sizeToFit()
+        size, h = button.frame().size, self.pane["view"].frame().size.height
+        button.setFrameOrigin_(NSMakePoint(self.PANE_W - 20 - size.width, h - 38 + (20 - size.height) / 2))
+
+    @staticmethod
+    def _mark(info):
+        """(label, rgb) of the coloured mark Claude's explanation and Copilot's re-check give a comment, or None."""
+        recheck = info["recheck"] or {}
+        if recheck.get("status") in ("preparing", "running"):
+            return "re-checking with Copilot…", BLUE
+        if info["status"] != "done" or info["stale"]:
+            return None
+        if not info["verdict"]:  # e.g. one explained before verdicts: not a pass
+            return "explanation without a verdict: explain again", GRAY
+        label, rgb = {"correct": ("explanation agrees", GREEN), "partly": ("explanation: partly correct", AMBER),
+                      "incorrect": ("explanation: incorrect", RED)}[info["verdict"]]
+        if recheck.get("outcome") == "kept":
+            label += " · Copilot re-checked and kept it"
+        return label, rgb
+
+    @staticmethod
+    def _concern(info):
+        """(Claude's concern about the comment, the colour of its verdict), or None when it has none."""
+        if info["status"] != "done" or info["stale"] or not info.get("concern"):
+            return None
+        rgb = {"partly": AMBER, "incorrect": RED}.get(info["verdict"])
+        return (info["concern"], rgb) if rgb else None
+
+    @classmethod
+    def _add_mark(cls, text, info):
+        mark = cls._mark(info)
+        if mark:
+            text.add("  ·  ", RichText().small, NSColor.secondaryLabelColor())
+            text.add("● " + mark[0].replace(" ", " ").replace(" · ", " · ")  # wraps as one
+                     .replace("-", "‑"),
+                     NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), color(mark[1]))
+        return text
+
+    def _fill_pane(self, scroll=True):
+        c = self.explaining
+        secondary = NSColor.secondaryLabelColor()
+        self._layout_explain_all()
+        if c is None:
+            text = RichText().add("Click a comment to have Claude explain it: what's wrong, why it matters, how the "
+                                  "fix works, and why it was suggested.", None, secondary)
+            self.pane["text"].textStorage().setAttributedString_(text.text)
+            self.pane["meta"].setStringValue_("")
+            self.pane["again"].setHidden_(True)
+            self.pane["recheck"].setHidden_(True)
+            return
+        info = self.actions["explanation"](c)
+        self.pane["again"].setHidden_(False)
+        text = self._add_where(self._heading(c), c)
+        self._add_mark(text, info).add("\n\n")
+        status = info["status"]
+        if status in ("preparing", "running"):
+            text.add("Claude is reading the PR and the code around this comment. It takes a minute or two; you can "
+                     "look at other comments or close the window meanwhile.", None, secondary)
+        elif status == "failed":
+            text.add("Couldn't explain it. ", RichText().bold, NSColor.systemRedColor()).add(info["error"] or "")
+        elif status == "done":
+            concern = self._concern(info)
+            if concern:  # the reason first, in the colour of its mark
+                text.callout("Concern: ", concern[0], concern[1]).add("\n")
+            if info["stale"]:
+                text.add("The comment was edited after this explanation. Click Explain again for one of the new "
+                         "text.\n\n", RichText().small, NSColor.systemOrangeColor())
+            elif not info["verdict"]:
+                text.add("This explanation doesn't end with a verdict (it may be from before they were added), so "
+                         "the comment has no colour mark. Click Explain again for one.\n\n", RichText().small,
+                         NSColor.systemOrangeColor())
+            text.markdown(info["text"])
+        recheck = info["recheck"]
+        questioned = status == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
+        self._recheck_section(text, recheck, questioned)
+        self.pane["text"].textStorage().setAttributedString_(text.text)
+        if scroll:
+            self.pane["text"].scrollPoint_(NSMakePoint(0, 0))
+        self.pane["meta"].setStringValue_(info["meta"])
+        again = self.pane["again"]
+        again.setTitle_("Stop" if status in ("preparing", "running") else "Explain again")
+        again.setEnabled_(status != "preparing")  # nothing to stop until Claude started
+        again.sizeToFit()
+        busy = bool(recheck) and recheck["status"] in ("preparing", "running")
+        self.pane["recheck"].setHidden_(not (questioned or busy))
+        self.pane["recheck"].setEnabled_(not busy)
+
+    def _recheck_section(self, text, recheck, questioned):
+        """Under the explanation: what Copilot's re-check of the comment did, or that one can be asked for."""
+        secondary = NSColor.secondaryLabelColor()
+        small, bold = RichText().small, NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold)
+        if not (recheck or questioned):
+            return
+        text.add("\n\nCopilot re-check\n", RichText().bold)
+        if self.recheck_error:
+            text.add(self.recheck_error + "\n", small, NSColor.systemRedColor())
+        status = (recheck or {}).get("status")
+        if status in ("preparing", "running"):
+            text.add(f'Copilot\'s Verification agent is checking Claude\'s concerns against the code '
+                     f'({recheck["meta"]}).', small, secondary)
+        elif status == "failed":
+            text.add("It failed: ", bold, NSColor.systemRedColor()).add(recheck["error"], small, secondary)
+        elif status == "done":
+            said = {"kept": "Copilot kept the comment: ", "corrected": "Copilot corrected the comment: ",
+                    "dropped": "Copilot dropped the comment, so it won't be pushed: ",
+                    "gone": "The comment was pushed or discarded before the re-check ended. "}[recheck["outcome"]]
+            text.add(said, bold, secondary).add(recheck["reason"] + f' ({recheck["meta"]})', small, secondary)
+        elif questioned:
+            text.add("Claude found a problem with this comment. Re-check with Copilot has Copilot's Verification "
+                     "agent check Claude's concerns against the code, then keep, correct or drop the comment. It "
+                     "uses AI credits.", small, secondary)
+
+    def _recheck(self):
+        c = self.explaining
+        if c is None:
+            return
+        self.recheck_error = self.actions["recheck"](c)
+        if self.recheck_error:
+            NSBeep()
+        self.explanation_changed()
+
+    def result_changed(self):
+        """A re-check corrected or dropped a comment in self.result: show what's left, keeping the ticks and the
+        drafts being edited."""
+        self._sync()
+        self.editors = {}  # their indices are the old ones
+        alive = self.result["comments"]
+        old = {id(c): i for i, c in enumerate(self.comments)}
+        kept = sorted((c for c in self.comments if any(c is d for d in alive)),
+                      key=lambda c: copilot_review.SEVERITIES.index(c["severity"]))
+        self.picked = [self.picked[old[id(c)]] for c in kept]
+        self.editing = {**({None: self.editing[None]} if None in self.editing else {}),
+                        **{i: self.editing[old[id(c)]] for i, c in enumerate(kept) if old[id(c)] in self.editing}}
+        self.comments = kept
+        self.explanation_changed()
+
+    def _again(self):
+        c = self.explaining
+        if c is None:
+            return
+        if self.actions["explanation"](c)["status"] == "running":
+            self.actions["stop_explain"](c)
+        else:
+            self.actions["explain"](c)
+        self.explanation_changed()
 
     def _edit(self, index):
         if index is None:
@@ -839,11 +1313,14 @@ class ReviewWindow:
         else:
             title = "Push the summary" if self.summary_picked else "Push"
         self.push_button.setTitle_(title)
-        self.push_button.setEnabled_((n > 0 or self.summary_picked) and not self.editing)  # save or cancel first
+        enabled = (n > 0 or self.summary_picked) and not self.editing  # save or cancel first
+        self.push_button.setEnabled_(enabled)
+        self.push_approve_item.setTitle_(title + " and approve" if enabled else "Push and approve")
+        self.push_approve_item.setEnabled_(enabled)
         self._layout_right()
 
     def _layout_right(self):
-        x = self.window.contentView().frame().size.width - 20
+        x = self.WIDTH - 20
         for button in self.right:
             button.sizeToFit()
             x -= button.frame().size.width
@@ -873,24 +1350,57 @@ class ReviewWindow:
         button.setBezelStyle_(NSBezelStyleRounded)
         return button
 
+    def _return_pressed(self):
+        """Return pushes, when Push would."""
+        if not self.push_button.isEnabled():
+            return False
+        self._fire("push")
+        return True
+
+    def _push_button(self):
+        """Push, as a split button: a click pushes, the arrow at its right has Push and approve."""
+        target = ButtonTarget.alloc().init()
+        target.callback = partial(self._fire, "push_approve")
+        self.targets.append(target)
+        menu = NSMenu.alloc().init()
+        menu.setAutoenablesItems_(False)  # _update_push enables it
+        self.push_approve_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Push and approve", "fire:",
+                                                                                         "")
+        self.push_approve_item.setTarget_(target)
+        menu.addItem_(self.push_approve_item)
+        target = ButtonTarget.alloc().init()
+        target.callback = partial(self._fire, "push")
+        self.targets.append(target)
+        self.push_button = NSComboButton.comboButtonWithTitle_menu_target_action_("Push", menu, target, "fire:")
+        self.push_button.setStyle_(NSComboButtonStyleSplit)
+        return self.push_button
+
     def _fire(self, action):
         if action == "close":
             self.close()
-        elif action == "push":
-            self.actions["push"](self._picked(), self.summary if self.summary_picked else None)
+        elif action in ("push", "push_approve"):
+            self.actions["push"](self._picked(), self.summary if self.summary_picked else None,
+                                 approve=action == "push_approve")
         else:
             self.actions[action]()
 
     def show(self):
-        self.window.center()
+        """Bring the window up, centred on the screen unless it's already showing where I left it."""
+        if not self.window.isVisible():
+            stats_view.fit_on_screen(self.window)
+            self.window.center()
         NSApp.activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
 
-    def set_pushing(self, pushing):
+    def set_pushing(self, pushing, approve=False):
+        """While the comments are posted, and with approve, the approval too: no second click on either."""
         if pushing:
             self.push_title = self.push_button.title()
-        self.push_button.setEnabled_(not pushing)
-        self.push_button.setTitle_("Pushing…" if pushing else self.push_title)
+        for control in (self.push_button, self.approve_button):
+            control.setEnabled_(not pushing)
+        self.push_button.setTitle_(("Pushing and approving…" if approve else "Pushing…") if pushing
+                                   else self.push_title)
+        self._layout_right()
 
     def set_approving(self, state):
         """state: "approving", "approved", or None to undo "approving" after a failure."""
@@ -904,7 +1414,8 @@ class ReviewWindow:
 # --- Prompt window -------------------------------------------------------------
 
 class PromptWindow:
-    """The review prompt and the subagents' instructions, read-only, from the files Copilot gets."""
+    """The review prompt and the subagents' instructions, from the files Copilot gets, and the prompt explanations
+    give Claude, read-only."""
 
     WIDTH, HEIGHT = 820, 680
 
@@ -916,7 +1427,7 @@ class PromptWindow:
             False,
         )
         self.window.setReleasedWhenClosed_(False)
-        self.window.setTitle_("Review prompt")
+        self.window.setTitle_("Prompts")
         self.window.setMinSize_(NSMakeSize(520, 360))
         view = self.window.contentView()
         w, h = self.WIDTH, self.HEIGHT
@@ -957,12 +1468,18 @@ class PromptWindow:
             (copilot_review.AGENT_LABELS.get(name.removesuffix(".agent.md"), name) + " subagent",
              os.path.join(folder, name), name.removesuffix(".agent.md"))
             for name in sorted(os.listdir(folder)) if name.endswith(".agent.md")
-        ]
+        ] + [("Explain prompt (Claude)", claude_explain.PROMPT_PATH, None),
+             ("Re-check prompt", copilot_review.RECHECK_PROMPT_PATH, None)]
         for i, (title, path, agent) in enumerate(sections):
             note = os.path.relpath(path, copilot_review.TOOL_DIR)
             if path == copilot_review.PROMPT_PATH:
                 note += ("  ·  {{key}} and {{base}} are filled in for each PR, and the lines of subagents that are "
                          "off in Settings are left out")
+            elif path == claude_explain.PROMPT_PATH:
+                note += "  ·  for Explain in the review window; {{key}} and {{comment}} are filled in for each comment"
+            elif path == copilot_review.RECHECK_PROMPT_PATH:
+                note += ("  ·  for Re-check with Copilot in the review window; the comment and Claude's explanation "
+                         "are filled in")
             elif agent not in agents:
                 note += "  ·  off in Settings: reviews don't run it"
             add(("\n\n" if i else "") + title + "\n", bold)
@@ -974,6 +1491,7 @@ class PromptWindow:
 
     def show(self):
         if not self.window.isVisible():
+            stats_view.fit_on_screen(self.window)
             self.window.center()
         NSApp.activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
@@ -1310,13 +1828,21 @@ def load_config():
     model = config.get("copilot_model")
     if not (isinstance(model, str) and model.strip()):
         config.pop("copilot_model", None)  # Copilot's default
+    account = config.get("claude_account")
+    if not (isinstance(account, str) and account.strip()):
+        config.pop("claude_account", None)  # the Claude login in ~/.claude
+    # the checks' colours that differ from AGENT_COLORS, "#RRGGBB"
+    colors = config.get("copilot_agent_colors")
+    config["copilot_agent_colors"] = {name: value for name, value in colors.items()
+                                      if name in AGENT_COLORS and isinstance(value, str) and HEX_RE.match(value)} \
+        if isinstance(colors, dict) else {}
     for name, default in REVIEW_DEFAULTS.items():
         if config.get(name) not in REVIEW_CHOICES[name]:
             config[name] = default
-    # the subagents that reviews skip; listing the ones off keeps a new subagent on. At least one runs.
+    # the subagents that reviews skip; listing the ones off keeps a new subagent on. At least one check runs.
     off = config.get("copilot_agents_off")
     off = [a for a in copilot_review.SUBAGENTS if a in off] if isinstance(off, list) else []
-    config["copilot_agents_off"] = off if len(off) < len(copilot_review.SUBAGENTS) else []
+    config["copilot_agents_off"] = off if not set(copilot_review.CHECKERS) <= set(off) else []
     return config
 
 
@@ -1340,7 +1866,8 @@ def load_state():
         # PRs reviewed from "Review a PR…" that the tracked repos don't list: other repos, drafts, my own, filtered
         "custom": state.get("custom") if isinstance(state.get("custom"), list) else [],
         # key -> Copilot review: {"status": preparing|running|done|failed, "session", "started", "pid", "head",
-        #                         "model", "effort", "context", "comments", "credits", "error"}
+        #                         "model", "effort", "context", "comments", "credits", "error",
+        #                         "explains": {comment id: an explanation, see PRReviewerApp.explain}}
         "reviews": state.get("reviews") if isinstance(state.get("reviews"), dict) else {},
         # key -> the PR's last activity when its last review started: no automatic review without anything new
         "reviewed_activity": state.get("reviewed_activity") if isinstance(state.get("reviewed_activity"), dict) else {},
@@ -1395,13 +1922,22 @@ class PRReviewerApp(rumps.App):
         except ValueError:
             self.config = {"repos": [], "allow": [], "block": [], "automation": dict(AUTOMATION_DEFAULTS),
                            "poll_minutes": DEFAULT_POLL_MINUTES, **REVIEW_DEFAULTS,
-                           "copilot_agents_off": []}
+                           "copilot_agents_off": [], "copilot_agent_colors": {}}
         self.config_mtime = config_mtime()
         self.state = load_state()
-        for job in self.state["reviews"].values():
+        for key, job in self.state["reviews"].items():
             if job.get("status") == "preparing":  # the app quit before Copilot started
                 job.update(status="failed", error="Interrupted: the app quit while preparing the review")
+            for entry in list(job.get("explains", {}).values()) + list(job.get("rechecks", {}).values()):
+                if entry["status"] == "preparing":  # the app quit before Claude or Copilot started
+                    entry.update(status="failed", error="Interrupted: the app quit before it started.")
+                elif entry["status"] == "running":  # it reads the checkout until _check_explains() sees it end
+                    claude_explain.adopt_checkout(review_dir(key))
         self.procs = {}  # key -> Popen of the reviews started by this run
+        self.explain_procs = {}  # (key, comment id) -> Popen of the explanations started by this run
+        self.recheck_procs = {}  # (key, comment id) -> Popen of the re-checks started by this run
+        self.explain_texts = {}  # (key, session, comment id) -> claude_explain.read(), once read
+        self.claude_accounts = [(None, claude_explain.DEFAULT_ACCOUNT)]  # for Settings; checked when it opens
         self.auto_busy = set()  # keys with an automatic push or approval in flight
         self.approving = set()  # keys approved with a row's Approve button, in flight
         self.automated_at = 0
@@ -1484,6 +2020,10 @@ class PRReviewerApp(rumps.App):
     def tick(self, _):
         self._check_config()
         self._check_reviews()
+        self._check_explains()
+        self._check_rechecks()
+        for window in self.windows.values():
+            window.tick()
         now = time.time()
         if now - self.automated_at >= 20:
             self.automated_at = now
@@ -1665,6 +2205,9 @@ class PRReviewerApp(rumps.App):
         finished = history.spending(history.load(history_path()))[2][1]
         running = sum(copilot_review.credits_so_far(job["session"]) or 0
                       for job in self.state["reviews"].values() if job["status"] == "running")
+        running += sum(copilot_review.credits_so_far(entry["session"]) or 0
+                       for job in self.state["reviews"].values() for entry in job.get("rechecks", {}).values()
+                       if entry["status"] == "running")
         return finished + running
 
     def _spending_summary(self):
@@ -2023,6 +2566,8 @@ class PRReviewerApp(rumps.App):
         }
         options = {"model": self.config.get("copilot_model"), "effort": self.config["copilot_effort"],
                    "context": self.config["copilot_context"], "agents": review_agents(self.config)}
+        # only what verification signs off reaches me: see _check_reviews
+        self.state["reviews"][key]["verified"] = copilot_review.VERIFIER in options["agents"]
         self._save_state()
         self._render()
         threading.Thread(target=self._review_worker, args=(key, session, options), daemon=True).start()
@@ -2157,7 +2702,10 @@ class PRReviewerApp(rumps.App):
             except Exception:
                 job["credits"] = {"total": 0.0, "agents": [], "tokens": 0, "models": []}
             try:
-                comments = copilot_review.read_result(workdir)["comments"]
+                result = copilot_review.read_result(workdir)
+                if job.get("verified") and copilot_review.signed_off(result):
+                    copilot_review.save_result(workdir, result)  # what verification didn't sign off is held back
+                comments = result["comments"]
                 job["comments"] = len(comments)
                 job["must_fix"] = sum(1 for c in comments if c["severity"] == "MUST-FIX")
                 job["status"] = "done"
@@ -2181,6 +2729,13 @@ class PRReviewerApp(rumps.App):
         window = self.windows.pop(key, None)
         if window:
             window.close()
+        for procs, entries in ((self.explain_procs, "explains"), (self.recheck_procs, "rechecks")):
+            for cid, entry in (job or {}).get(entries, {}).items():
+                if entry["status"] == "running":  # one still preparing is stopped and released once it starts
+                    copilot_review.stop(entry["pid"])
+                    procs.pop((key, cid), None)
+                    threading.Thread(target=claude_explain.release_checkout, args=(review_dir(key),),
+                                     daemon=True).start()
         if job and job.get("status") == "running" and job.get("pid"):
             copilot_review.stop(job["pid"])
             # what it has spent so far: its last usage checkpoint
@@ -2249,9 +2804,292 @@ class PRReviewerApp(rumps.App):
             "open": partial(webbrowser.open, pr["url"]),
             "session": partial(subprocess.Popen, ["open", "-e", transcript]) if transcript else None,
             "save": partial(self._save_edits, key, session),
-        }, stale=new_commits(pr, job), summary_new=summary is not None, code=code)
+            "explain": partial(self.explain, key, session),
+            "stop_explain": partial(self.stop_explain, key, session),
+            "explanation": partial(self.explanation, key, session),
+            "recheck": partial(self.recheck, key, session),
+        }, stale=new_commits(pr, job), summary_new=summary is not None, code=code,
+            colors=agent_colors(self.config))
         self.windows[key] = window
         window.show()
+
+    # explanations of the comments, by Claude
+
+    def explain(self, key, session, comment):
+        """Have Claude explain a comment of a finished review, in the background, with the Explanations settings.
+        Its state goes in the review's "explains": {"status": preparing|running|done|failed, "pid", "started",
+        "finished", "model", "effort", "context", "hash" (of the comment it explained), "error", "answer_model",
+        "seconds"}; its text in the review folder."""
+        job = self.state["reviews"].get(key)
+        if not job or job["session"] != session:
+            return
+        cid = str(comment["id"])
+        entry = job.setdefault("explains", {}).get(cid)
+        if entry and entry["status"] in ("preparing", "running"):
+            return
+        self._check_config()
+        options = {name: self.config[f"claude_{name}"] for name in ("model", "effort", "context")}
+        job["explains"][cid] = dict(options, status="preparing", started=time.time(),
+                                    hash=claude_explain.comment_hash(comment))
+        self.explain_texts.pop((key, session, cid), None)
+        self._save_state()
+        owner, name, _ = copilot_review.split_key(key)
+        clone, workdir = os.path.join(clones_dir(), owner, name), review_dir(key)
+        account = self.config.get("claude_account")
+
+        def worker():
+            try:
+                claude_explain.acquire_checkout(workdir, clone, job.get("head"))
+            except Exception as e:
+                AppHelper.callAfter(self._explain_failed, key, session, cid, f"Couldn't check out the PR's code: {e}")
+                return
+            try:
+                proc = claude_explain.start(key, workdir, cid, comment, account=account,
+                                            sources=ReviewWindow.SOURCES, **options)
+            except Exception as e:
+                claude_explain.release_checkout(workdir)
+                AppHelper.callAfter(self._explain_failed, key, session, cid, str(e))
+                return
+            AppHelper.callAfter(self._explain_started, key, session, cid, proc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _explain_entry(self, key, session, cid):
+        job = self.state["reviews"].get(key)
+        if job and job["session"] == session:
+            return job.get("explains", {}).get(cid)
+        return None
+
+    def _explain_started(self, key, session, cid, proc):
+        entry = self._explain_entry(key, session, cid)
+        if entry is None or entry["status"] != "preparing":  # the review was discarded or pushed meanwhile
+            copilot_review.stop(proc.pid)
+            threading.Thread(target=claude_explain.release_checkout, args=(review_dir(key),), daemon=True).start()
+            return
+        entry.update(status="running", pid=proc.pid)
+        self.explain_procs[(key, cid)] = proc
+        self._save_state()
+        self._explanation_changed(key)
+
+    def _explain_failed(self, key, session, cid, error):
+        entry = self._explain_entry(key, session, cid)
+        if entry is None:
+            return
+        entry.update(status="failed", error=error, finished=time.time())
+        self._save_state()
+        self._explanation_changed(key)
+
+    def stop_explain(self, key, session, comment):
+        cid = str(comment["id"])
+        entry = self._explain_entry(key, session, cid)
+        if entry is None or entry["status"] != "running":
+            return
+        copilot_review.stop(entry["pid"])
+        self.explain_procs.pop((key, cid), None)
+        entry.update(status="failed", error="Stopped.", finished=time.time())
+        self._save_state()
+        threading.Thread(target=claude_explain.release_checkout, args=(review_dir(key),), daemon=True).start()
+        self._explanation_changed(key)
+
+    def _check_explains(self):
+        """Pick up the explanations whose Claude has exited, including ones started before an app restart."""
+        for key, job in list(self.state["reviews"].items()):
+            for cid, entry in job.get("explains", {}).items():
+                if entry["status"] != "running":
+                    continue
+                proc = self.explain_procs.get((key, cid))
+                if proc.poll() is None if proc else copilot_review.alive(entry["pid"]):
+                    continue
+                self.explain_procs.pop((key, cid), None)
+                workdir = review_dir(key)
+                try:
+                    answer = claude_explain.read(workdir, cid)
+                    entry.update(status="done", answer_model=answer["model"], seconds=answer["seconds"],
+                                 verdict=answer["verdict"])
+                    self.explain_texts[(key, job["session"], cid)] = answer
+                except RuntimeError as e:
+                    entry.update(status="failed", error=str(e))
+                entry["finished"] = time.time()
+                self._save_state()
+                threading.Thread(target=claude_explain.release_checkout, args=(workdir,), daemon=True).start()
+                self._explanation_changed(key)
+
+    def _explanation_changed(self, key):
+        window = self.windows.get(key)
+        if window:
+            window.explanation_changed()
+
+    def explanation(self, key, session, comment):
+        """What the review window shows of a comment's explanation: {"status": None (never asked for), preparing,
+        running, done or failed, "text", "error", "meta": the model, effort and time, "stale": the comment was
+        edited since, "verdict": Claude's on the comment, "correct", "partly", "incorrect" or None,
+        "recheck": see recheck_info()}."""
+        cid = str(comment["id"])
+        entry = self._explain_entry(key, session, cid)
+        info = {"status": None, "text": "", "error": "", "meta": "", "stale": False, "verdict": None,
+                "concern": None, "recheck": self.recheck_info(key, session, cid)}
+        if entry is None:
+            return info
+        info["status"] = entry["status"]
+        effort = {"xhigh": "extra high"}.get(entry["effort"], entry["effort"]) + " effort"
+        model = "Claude Code's default model" if entry["model"] == "default" else entry["model"].title()
+        if entry["status"] in ("preparing", "running"):
+            seconds = int(time.time() - entry["started"])
+            info["meta"] = f"{model} · {effort} · {seconds // 60}:{seconds % 60:02d}"
+        elif entry["status"] == "failed":
+            info.update(error=entry.get("error") or "", meta=f"{model} · {effort}")
+        else:
+            answer = self.explain_texts.get((key, session, cid))
+            if answer is None:
+                try:
+                    answer = self.explain_texts[(key, session, cid)] = claude_explain.read(review_dir(key), cid)
+                except RuntimeError as e:
+                    info.update(status="failed", error=str(e))
+                    return info
+            info.update(text=answer["text"], stale=entry["hash"] != claude_explain.comment_hash(comment),
+                        verdict=answer.get("verdict"), concern=answer.get("concern"),
+                        meta=f'{entry.get("answer_model") or model} · {effort} · took {round(entry.get("seconds", 0))}s')
+        return info
+
+    # re-checks by Copilot, of a comment Claude's explanation questioned
+
+    def recheck(self, key, session, comment):
+        """Have Copilot's verifier check the comment again, against the concerns of Claude's explanation, and keep,
+        correct or drop it. Uses AI credits, within the budget. Its state goes in the review's "rechecks":
+        {comment id: {"status": preparing|running|done|failed, "session", "pid", "started", "finished", "model",
+        "effort", "context", "outcome": kept|corrected|dropped|gone, "reason", "error"}}. Returns an error message,
+        or None once it started."""
+        job = self.state["reviews"].get(key)
+        if not job or job["session"] != session:
+            return "The review is gone."
+        cid = str(comment["id"])
+        entry = job.setdefault("rechecks", {}).get(cid)
+        if entry and entry["status"] in ("preparing", "running"):
+            return None
+        info = self.explanation(key, session, comment)
+        if info["status"] != "done" or info["stale"]:
+            return "Explain the comment first: Copilot checks the explanation's concerns."
+        if self._over_budget():
+            return "The monthly AI credit budget is used up."
+        self._check_config()
+        options = {"model": self.config.get("copilot_model"), "effort": self.config["copilot_effort"],
+                   "context": self.config["copilot_context"]}
+        recheck_session = str(uuid.uuid4())
+        job["rechecks"][cid] = dict(options, status="preparing", session=recheck_session, started=time.time(),
+                                    model_used=self.config.get("copilot_model") or copilot_review.default_model())
+        self._save_state()
+        owner, name, _ = copilot_review.split_key(key)
+        clone, workdir = os.path.join(clones_dir(), owner, name), review_dir(key)
+        concerns = info["text"] + f'\n\nVerdict: {info["verdict"] or "not given"}'
+
+        def worker():
+            try:
+                claude_explain.acquire_checkout(workdir, clone, job.get("head"))
+            except Exception as e:
+                AppHelper.callAfter(self._recheck_failed, key, session, cid, f"Couldn't check out the PR's code: {e}")
+                return
+            try:
+                proc = copilot_review.start_recheck(key, workdir, cid, recheck_session, comment, concerns, **options)
+            except Exception as e:
+                claude_explain.release_checkout(workdir)
+                AppHelper.callAfter(self._recheck_failed, key, session, cid, str(e))
+                return
+            AppHelper.callAfter(self._recheck_started, key, session, cid, proc)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._explanation_changed(key)
+        return None
+
+    def _recheck_entry(self, key, session, cid):
+        job = self.state["reviews"].get(key)
+        if job and job["session"] == session:
+            return job.get("rechecks", {}).get(cid)
+        return None
+
+    def _recheck_started(self, key, session, cid, proc):
+        entry = self._recheck_entry(key, session, cid)
+        if entry is None or entry["status"] != "preparing":  # the review was discarded or pushed meanwhile
+            copilot_review.stop(proc.pid)
+            threading.Thread(target=claude_explain.release_checkout, args=(review_dir(key),), daemon=True).start()
+            return
+        entry.update(status="running", pid=proc.pid)
+        self.recheck_procs[(key, cid)] = proc
+        self._save_state()
+        self._explanation_changed(key)
+
+    def _recheck_failed(self, key, session, cid, error):
+        entry = self._recheck_entry(key, session, cid)
+        if entry is None:
+            return
+        entry.update(status="failed", error=error, finished=time.time())
+        self._save_state()
+        self._explanation_changed(key)
+
+    def _check_rechecks(self):
+        """Pick up the re-checks whose Copilot has exited: log their credits, and apply their verdict."""
+        for key, job in list(self.state["reviews"].items()):
+            for cid, entry in job.get("rechecks", {}).items():
+                if entry["status"] != "running":
+                    continue
+                proc = self.recheck_procs.get((key, cid))
+                if proc.poll() is None if proc else copilot_review.alive(entry["pid"]):
+                    continue
+                self.recheck_procs.pop((key, cid), None)
+                workdir = review_dir(key)
+                files = copilot_review.recheck_dir(workdir, cid)
+                try:
+                    spent = copilot_review.credits(files, entry["session"])
+                except Exception:
+                    spent = {"total": 0.0, "agents": [], "tokens": 0, "models": []}
+                try:
+                    outcome = copilot_review.read_recheck(workdir, cid)
+                    entry.update(status="done", reason=outcome["reason"],
+                                 outcome=self._apply_recheck(key, job, cid, outcome) or "gone")
+                except (RuntimeError, OSError) as e:
+                    entry.update(status="failed", error=str(e))
+                entry.update(finished=time.time(), credits=round(spent["total"], 3))
+                history.append(history_path(), {
+                    "event": "recheck", "key": key, "status": entry["status"], "outcome": entry.get("outcome"),
+                    "credits": round(spent["total"], 3),
+                    "agents": [[label, round(c, 3)] for label, c in spent["agents"]], "tokens": spent["tokens"],
+                    "models": [[m, round(c, 3)] for m, c in spent["models"]],
+                    "model": entry.get("model_used"), "effort": entry.get("effort"), "context": entry.get("context"),
+                })
+                self._save_state()
+                threading.Thread(target=claude_explain.release_checkout, args=(workdir,), daemon=True).start()
+                self._explanation_changed(key)
+                self._render()
+
+    def _apply_recheck(self, key, job, cid, outcome):
+        """Apply the verdict to the review's result, the one in its open window if there is one, and save it."""
+        workdir = review_dir(key)
+        window = self.windows.get(key)
+        result = window.result if window else copilot_review.read_result(workdir)
+        applied = copilot_review.apply_recheck(result, cid, outcome)
+        if applied is None:
+            return None
+        copilot_review.save_result(workdir, result)
+        job["comments"] = len(result["comments"])
+        job["must_fix"] = sum(1 for c in result["comments"] if c["severity"] == "MUST-FIX")
+        if window:
+            window.result_changed()
+        return applied
+
+    def recheck_info(self, key, session, cid):
+        """What the review window shows of a comment's re-check: None when there's none, else {"status",
+        "meta", "outcome", "reason", "error"}."""
+        entry = self._recheck_entry(key, session, cid)
+        if entry is None:
+            return None
+        info = {"status": entry["status"], "outcome": entry.get("outcome"), "reason": entry.get("reason") or "",
+                "error": entry.get("error") or "", "meta": ""}
+        if entry["status"] in ("preparing", "running"):
+            seconds = int(time.time() - entry["started"])
+            so_far = copilot_review.credits_so_far(entry["session"]) if entry["status"] == "running" else None
+            info["meta"] = f"{seconds // 60}:{seconds % 60:02d}" + (f" · {so_far:.1f} AIC" if so_far else "")
+        elif entry["status"] == "done":
+            info["meta"] = f'{entry.get("credits", 0):.1f} AIC'
+        return info
 
     def _save_edits(self, key, session, result):
         """Keep the comments I edited in the review window, for pushing and for the next time it opens."""
@@ -2267,29 +3105,57 @@ class PRReviewerApp(rumps.App):
         self._save_state()
         self._render()
 
-    def _push_review(self, key, comments, summary):
+    def _push_review(self, key, comments, summary, approve=False, latest=False):
+        """Post the comments as one review on the reviewed commit. approve: that review also approves the PR, so the
+        author gets one notification; when the PR got new commits since, ask first, then push the comments on the
+        reviewed commit and approve the latest one (latest), as Approve does."""
         window = self.windows.get(key)
         job = self.state["reviews"].get(key)
         if not window or not job:
             return
-        window.set_pushing(True)
+        window.set_pushing(True, approve)
 
         def worker():
             try:
                 token = self.token or gh_token()
+                if approve and not latest:
+                    head = copilot_review.head_sha(key, token)
+                    if head != job["head"]:
+                        AppHelper.callAfter(self._push_approve_moved, key, comments, summary, job["head"], head)
+                        return
                 # someone may have commented meanwhile
                 fresh, _, summary_new = copilot_review.to_push(key, comments, token, summary)
-                if fresh or summary_new:
-                    copilot_review.push(key, review_dir(key), job["head"], fresh, token, summary_new)
+                if approve and not latest:  # one review: the comments, and the approval, even with no comments left
+                    copilot_review.push(key, review_dir(key), job["head"], fresh, token, summary_new, approve=True)
+                else:
+                    if fresh or summary_new:
+                        copilot_review.push(key, review_dir(key), job["head"], fresh, token, summary_new)
+                    if approve:
+                        copilot_review.approve(key, None, token)
             except urllib.error.HTTPError as e:
                 AppHelper.callAfter(self._push_failed, key, http_error_text(e))
                 return
             except Exception as e:
                 AppHelper.callAfter(self._push_failed, key, str(e))
                 return
-            AppHelper.callAfter(self._pushed, key, len(fresh), len(comments) - len(fresh), False, bool(summary_new))
+            AppHelper.callAfter(self._pushed, key, len(fresh), len(comments) - len(fresh), False, bool(summary_new),
+                                approve)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _push_approve_moved(self, key, comments, summary, reviewed, head):
+        """Push and approve, but the PR got new commits since the review: GitHub won't take an approval of the
+        reviewed commit, so ask about approving the latest one."""
+        window = self.windows.get(key)
+        if window:
+            window.set_pushing(False)
+        if rumps.alert(
+            f"{key} has new commits since this review",
+            f"Copilot reviewed {reviewed[:7]}; the PR is now at {head[:7]}. Push the comments on the reviewed commit, "
+            "and approve the latest commit anyway? Its changes since the review weren't reviewed.",
+            ok="Push and approve anyway", cancel="Cancel",
+        ) == 1:
+            self._push_review(key, comments, summary, approve=True, latest=True)
 
     def _push_failed(self, key, error):
         window = self.windows.get(key)
@@ -2311,15 +3177,20 @@ class PRReviewerApp(rumps.App):
             "comments": job.get("comments", 0), "must_fix": job.get("must_fix", 0),
         })
 
-    def _pushed(self, key, posted, skipped, auto=False, summary=False):
+    def _pushed(self, key, posted, skipped, auto=False, summary=False, approved=False):
         self.auto_busy.discard(key)
         history.append(history_path(), {"event": "push", "key": key, "posted": posted, "skipped": skipped,
                                         "auto": auto, "summary": summary})
+        if approved:
+            history.append(history_path(), {"event": "approve", "key": key, "auto": auto})
         message = f'Posted {posted} comment{"s" if posted != 1 else ""}' + (" and the summary" if summary else "")
         if skipped:
             message += f", left out {skipped} already on the PR"
-        notify(f"Review of {key} pushed" + (" automatically" if auto else ""), message)
-        if posted or summary:
+        notify(f"Review of {key} pushed" + (" and approved" if approved else "") + (" automatically" if auto else ""),
+               message)
+        if approved:
+            self._submitted(key, "APPROVED")
+        elif posted or summary:
             self._submitted(key, "COMMENTED")
         self._drop_review(key)
         self._save_state()
@@ -2548,10 +3419,20 @@ class PRReviewerApp(rumps.App):
         new = r and repo_key(r).lower() not in {repo_key(x).lower() for x in self.repos}
         self.settings_window.show(suggest=clip if new else None, focus=focus)
         threading.Thread(target=self._models_worker, daemon=True).start()
+        threading.Thread(target=self._accounts_worker, daemon=True).start()
 
     def _models_worker(self):
         models = copilot_review.models()
         AppHelper.callAfter(self._got_models, models)
+
+    def _accounts_worker(self):
+        accounts = claude_explain.accounts()
+        AppHelper.callAfter(self._got_accounts, accounts)
+
+    def _got_accounts(self, accounts):
+        if accounts != self.claude_accounts:
+            self.claude_accounts = accounts
+            self._update_settings(self._groups()[0])
 
     def _got_models(self, models):
         if models and models != self.models:
@@ -2567,7 +3448,8 @@ class PRReviewerApp(rumps.App):
                 detail += f' · {len(admins)} admin{"s" if len(admins) != 1 else ""}'
             repos.append((repo_key(r), detail, led_image(rgb), ", ".join(admins)))
         self.settings_window.update(self.config, repos, self.month_spent, self._budget_share(),
-                                    (copilot_review.default_model(), self.models))
+                                    (copilot_review.default_model(), self.models), self.claude_accounts,
+                                    {f"prr-{source}": rgb for source, rgb in agent_colors(self.config).items()})
 
     # settings: each returns an error message, or None once it's saved
 
@@ -2666,17 +3548,40 @@ class PRReviewerApp(rumps.App):
         self._save_config()
 
     def set_review_option(self, name, value):
-        """name: "copilot_effort" or "copilot_context"; value: one of REVIEW_CHOICES[name]."""
+        """name: a key of REVIEW_CHOICES, e.g. "copilot_effort" or "claude_model"; value: one of its choices."""
         self._check_config()
         self.config[name] = value
         self._save_config()
 
+    def set_claude_account(self, account):
+        """account: the Claude config folder explanations run with, None for the default one (~/.claude)."""
+        self._check_config()
+        if account:
+            self.config["claude_account"] = account
+        else:
+            self.config.pop("claude_account", None)
+        self._save_config()
+
+    def set_agent_color(self, name, rgb):
+        """name: one of AGENT_COLORS; rgb: its new colour, None for its default. Open review windows follow."""
+        self._check_config()
+        colors = dict(self.config["copilot_agent_colors"])
+        if rgb is None or rgb_hex(rgb) == AGENT_COLORS[name]:
+            colors.pop(name, None)
+        else:
+            colors[name] = rgb_hex(rgb)
+        self.config["copilot_agent_colors"] = colors
+        self._save_config()
+        for window in self.windows.values():
+            window.set_colors(agent_colors(self.config))
+
     def set_agent(self, name, on):
-        """name: one of copilot_review.SUBAGENTS. Returns an error message, or None. The last one can't be turned off."""
+        """name: one of copilot_review.SUBAGENTS. Returns an error message, or None. The last check can't be turned
+        off: Verification alone would have nothing to verify."""
         self._check_config()
         off = [a for a in self.config["copilot_agents_off"] if a != name] + ([] if on else [name])
-        if len(off) == len(copilot_review.SUBAGENTS):
-            return "At least one subagent has to run."
+        if set(copilot_review.CHECKERS) <= set(off):
+            return "At least one check has to run."
         self.config["copilot_agents_off"] = [a for a in copilot_review.SUBAGENTS if a in off]
         self._save_config()
         return None
