@@ -17,6 +17,7 @@ import copilot_review
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 PROMPT_PATH = os.path.join(TOOL_DIR, "claude", "explain-prompt.md")
+RECHECK_PART_RE = re.compile(r"\{\{#recheck\}\}\n(.*?)\{\{/recheck\}\}\n", re.DOTALL)  # of the prompt
 DEFAULT_ACCOUNT = "~/.claude"  # where `claude` keeps its login when CLAUDE_CONFIG_DIR isn't set
 
 MODELS = ["default", "fable", "opus", "sonnet", "haiku"]  # aliases for the latest of each; default: Claude Code's
@@ -104,10 +105,15 @@ def comment_markdown(comment, sources=None):
     return "\n".join(lines) + "\n\n" + comment["body"]
 
 
-def explain_prompt(key, comment, sources=None):
+def explain_prompt(key, comment, sources=None, rechecked=None):
+    """rechecked: what Copilot's re-check that kept this comment answered, {"concern" or None, "reason"}."""
     with open(PROMPT_PATH) as f:
         prompt = f.read()
-    for name, value in {"key": key, "comment": comment_markdown(comment, sources)}.items():
+    prompt = RECHECK_PART_RE.sub(lambda part: part.group(1) if rechecked else "", prompt)
+    values = {"key": key, "comment": comment_markdown(comment, sources)}
+    if rechecked:
+        values.update(earlier_concern=rechecked["concern"] or "(it wasn't kept)", copilot_reason=rechecked["reason"])
+    for name, value in values.items():
         prompt = prompt.replace("{{" + name + "}}", value)
     return prompt
 
@@ -163,8 +169,10 @@ def release_checkout(workdir):
 
 # --- Running Claude ---------------------------------------------------------------
 
-def start(key, workdir, cid, comment, model="default", effort="medium", context="auto", account=None, sources=None):
-    """Start Claude in the background; returns the Popen. Its answer goes to output_path(workdir, cid)."""
+def start(key, workdir, cid, comment, model="default", effort="medium", context="auto", account=None, sources=None,
+          rechecked=None):
+    """Start Claude in the background; returns the Popen. Its answer goes to output_path(workdir, cid).
+    rechecked: see explain_prompt."""
     claude = find_claude()
     if not claude:
         raise RuntimeError("Claude Code not found. Install it from https://claude.com/claude-code, then sign in "
@@ -176,7 +184,7 @@ def start(key, workdir, cid, comment, model="default", effort="medium", context=
         if os.path.exists(path):
             os.remove(path)  # an earlier answer: this one replaces it
     cmd = [
-        claude, "-p", explain_prompt(key, comment, sources),
+        claude, "-p", explain_prompt(key, comment, sources, rechecked),
         "--output-format", "json",
         "--tools", TOOLS,
         # no hooks, settings, MCP servers, skills or saved session: only the files in the review folder
@@ -203,7 +211,8 @@ def model_name(model_id):
 
 
 def read(workdir, cid):
-    """The finished explanation: {"text", "model", "seconds"}; raises RuntimeError with why there's none."""
+    """The finished explanation: {"text", "verdict", "concern", "correction": see split_correction, "model",
+    "seconds"}; raises RuntimeError with why there's none."""
     out = output_path(workdir, cid)
     try:
         with open(out) as f:
@@ -225,11 +234,29 @@ def read(workdir, cid):
     if result.get("is_error") or result.get("subtype") != "success" or not text:
         raise RuntimeError(text or f'Claude stopped: {result.get("subtype") or "no answer"}')
     text, verdict = split_verdict(text)
+    correction, text = split_correction(text)  # first: what it quotes isn't the explanation's concern
     concern, text = split_concern(text)
     usage = result.get("modelUsage") or {}
     main = max(usage, key=lambda m: usage[m].get("outputTokens", 0), default=None)
-    return {"text": text, "verdict": verdict, "concern": concern, "model": model_name(main) if main else "",
-            "seconds": (result.get("duration_ms") or 0) / 1000}
+    return {"text": text, "verdict": verdict, "concern": concern, "correction": correction,
+            "model": model_name(main) if main else "", "seconds": (result.get("duration_ms") or 0) / 1000}
+
+
+CORRECTION_RE = re.compile(r"\s*<corrected-comment>\s*(.*?)\s*</corrected-comment>\s*", re.DOTALL)
+CORRECTION_PARTS_RE = re.compile(r"[*_]*level[*_]*\s*:\s*[*_]*\s*([^\n]+)\n\s*[*_]*title[*_]*\s*:\s*[*_]*\s*([^\n]+)\n+(.+)",
+                                 re.IGNORECASE | re.DOTALL)
+
+
+def split_correction(text):
+    """(the comment as Claude would post it instead, {"severity", "title", "body"}, or None; the explanation without
+    it). One it wrote in another form stays in the text, to read."""
+    match = CORRECTION_RE.search(text)
+    parts = CORRECTION_PARTS_RE.fullmatch(match.group(1)) if match else None
+    if not parts:
+        return None, text
+    correction = {"severity": copilot_review.severity(parts.group(1)), "title": parts.group(2).strip(" *_"),
+                  "body": parts.group(3).strip()}
+    return correction, (text[:match.start()] + "\n\n" + text[match.end():]).strip()
 
 
 CONCERN_RE = re.compile(r"(?:^|\n\n)[ \t]*[*_]*concern[*_]*\s*:\s*[*_]*\s*(.+?)(?=\n\s*\n|\Z)", re.IGNORECASE | re.DOTALL)

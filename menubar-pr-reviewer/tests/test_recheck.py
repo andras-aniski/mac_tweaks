@@ -115,6 +115,164 @@ def test_a_recheck_that_drops_the_comment(app, review):
     assert month[1] == 2.5 and month[2] == 0  # its credits count, but it isn't a review
 
 
+PARTLY = ("**Concern:** Removing the fallback already fails a test, so the claim is wrong.\n\n"
+          "**What's wrong**: only the guard is untested.\n\n"
+          "<corrected-comment>\nLevel: nit\nTitle: Guard untested\n\nThe guard on `a.ts:1` has no test.\n\n"
+          "**Concern:** not the explanation's.\n</corrected-comment>\n\nVerdict: partly correct")
+
+
+def explain_partly(app, text=PARTLY):
+    """Explain the first comment again, and have Claude find it partly correct."""
+    comment = comment_of(app)
+    app.explain(key(1), "s", comment)
+    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
+        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
+        "result": text})
+    app.explain_procs[(key(1), "0")].code = 0
+    app._check_explains()
+    return comment
+
+
+def test_copilot_gets_the_concern_it_is_asked_to_check(app, review):
+    app.recheck(key(1), "s", explain_partly(app))
+    (_, concerns, _), = review
+    assert concerns.startswith("**Concern:** Removing the fallback already fails a test")
+    assert "only the guard is untested" in concerns and concerns.endswith("Verdict: partly")
+
+
+def test_the_explanation_gives_the_comment_as_claude_would_post_it(app, review):
+    info = app.explanation(key(1), "s", explain_partly(app))
+    assert info["correction"] == {"severity": "NITPICK", "title": "Guard untested",
+                                  "body": "The guard on `a.ts:1` has no test.\n\n**Concern:** not the explanation's."}
+    assert info["verdict"] == "partly" and info["concern"].startswith("Removing the fallback")
+    assert info["text"] == "**What's wrong**: only the guard is untested."
+    assert m.ReviewWindow._correction(info) == info["correction"]
+    assert m.ReviewWindow._correction(dict(info, stale=True)) is None
+    assert m.ReviewWindow._correction(dict(info, verdict="correct")) is None
+    past = {k: v for k, v in info.items() if k != "correction"}  # kept before there were any
+    assert m.ReviewWindow._correction(past) is None
+
+
+def test_split_correction():
+    block = "<corrected-comment>\n**Level:** SHOULD-FIX\n**Title:** T\n\nB\n\nC\n</corrected-comment>"
+    assert claude_explain.split_correction(f"Before.\n\n{block}\n\nAfter.") == (
+        {"severity": "SHOULD-FIX", "title": "T", "body": "B\n\nC"}, "Before.\n\nAfter.")
+    assert claude_explain.split_correction("No version.") == (None, "No version.")
+    for broken in ("<corrected-comment>\nJust text.\n</corrected-comment>", "<corrected-comment>\nLevel: NIT\nTitle: T\n\nB"):
+        assert claude_explain.split_correction(broken) == (None, broken)  # stays in the text, to read
+
+
+def test_using_claudes_version_replaces_the_comment_and_explains_it_afresh(app, review):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "confirmed", "reason": "Copilot disagrees."})  # the deadlock: Copilot kept it
+    assert app.recheck_info(key(1), "s", "0")["outcome"] == "kept"
+
+    assert app.use_correction(key(1), "s", comment) is None
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    corrected = next(c for c in result["comments"] if c["id"] == 0)
+    assert (corrected["severity"], corrected["title"]) == ("NITPICK", "Guard untested")
+    assert corrected["path"] == "a.ts" and corrected["line"] == 1  # on the same line
+    assert corrected["verification"]["verdict"] == copilot_review.CORRECTED_BY_CLAUDE
+    assert corrected["verification"]["note"].startswith("Removing the fallback")
+    assert [c["id"] for c in result["comments"]] == [1, 0]  # sorted by its new level
+    job = app.state["reviews"][key(1)]
+    assert job["must_fix"] == 0
+
+    info = app.explanation(key(1), "s", corrected)
+    assert info["status"] == "running" and not info["stale"]  # a new explanation, of the new text
+    assert info["correction"] is None and info["recheck"] is None  # Copilot's verdict was on the old text
+    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
+        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
+        "result": "**What's wrong**: the guard is untested.\n\nVerdict: correct"})
+    app.explain_procs[(key(1), "0")].code = 0
+    app._check_explains()
+    assert m.ReviewWindow._mark(app.explanation(key(1), "s", corrected)) == ("explanation agrees", m.GREEN)
+
+
+def test_claudes_version_is_only_used_on_the_text_it_was_written_for(app, review):
+    comment = comment_of(app)
+    assert app.use_correction(key(1), "s", comment).startswith("This explanation has no corrected comment")  # none
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    assert app.use_correction(key(1), "s", comment).startswith("Copilot is re-checking")
+    finish(app, {"verdict": "confirmed", "reason": "Kept."})
+    edited = dict(comment, body="My own words.")
+    assert app.use_correction(key(1), "s", edited).startswith("This explanation has no corrected comment")
+    assert comment_of(app)["title"] == "Sale price 0"  # nothing changed
+
+
+def test_a_comment_gone_meanwhile_cant_take_claudes_version(app, review):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "rejected", "reason": "Not real."})
+    assert app.use_correction(key(1), "s", comment).startswith("Copilot dropped this comment")
+
+
+def explain_again_prompt(app, monkeypatch, comment):
+    """The prompt Claude gets when the comment is explained again."""
+    prompts = []
+
+    def start(key, workdir, cid, comment, sources=None, rechecked=None, **options):
+        prompts.append(claude_explain.explain_prompt(key, comment, sources, rechecked))
+        return FakeProc(4242)
+
+    monkeypatch.setattr(claude_explain, "start", start)
+    app.explain(key(1), "s", comment)
+    return prompts[0]
+
+
+def test_explaining_again_answers_why_copilot_kept_the_comment(app, review, monkeypatch):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "confirmed", "reason": "Both fallbacks are untested: see total.spec.ts."})
+    prompt = explain_again_prompt(app, monkeypatch, comment)
+    assert "The concern: Removing the fallback already fails a test" in prompt
+    assert "Both fallbacks are untested: see total.spec.ts." in prompt
+    assert "{{" not in prompt
+
+
+def test_copilot_is_not_mentioned_unless_it_kept_the_comment(app, review, monkeypatch):
+    comment = explain_partly(app)
+    prompt = explain_again_prompt(app, monkeypatch, comment)  # no re-check yet
+    assert "{{" not in prompt and "Copilot" not in prompt
+    assert "with file paths and lines" in prompt  # the rest of the prompt is there
+
+    corrected = explain_partly(app)
+    app.recheck(key(1), "s", corrected)
+    finish(app, {"verdict": "corrected", "reason": "Narrowed.", "severity": "nit", "title": "T", "body": "B."})
+    assert "Copilot" not in explain_again_prompt(app, monkeypatch, comment_of(app))
+
+
+def test_copilot_kept_the_text_it_saw_not_a_later_edit(app, review, monkeypatch):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "confirmed", "reason": "Kept."})
+    edited = dict(comment, body="My own words.")
+    assert "Copilot" not in explain_again_prompt(app, monkeypatch, edited)
+
+
+def test_a_recheck_from_before_the_hash_still_counts(app, review, monkeypatch):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "confirmed", "reason": "Kept for a reason."})
+    entry = app.state["reviews"][key(1)]["rechecks"]["0"]
+    del entry["hash"], entry["concern"]
+    prompt = explain_again_prompt(app, monkeypatch, comment)
+    assert "Kept for a reason." in prompt and "The concern: (it wasn't kept)" in prompt
+
+
+def test_claudes_version_is_explained_without_copilots_reason(app, review, monkeypatch):
+    comment = explain_partly(app)
+    app.recheck(key(1), "s", comment)
+    finish(app, {"verdict": "confirmed", "reason": "About the old text."})
+    prompts = []
+    monkeypatch.setattr(claude_explain, "start", lambda key, workdir, cid, comment, sources=None, rechecked=None, **o: (
+        prompts.append(claude_explain.explain_prompt(key, comment, sources, rechecked)), FakeProc(4242))[1])
+    assert app.use_correction(key(1), "s", comment) is None
+    assert "About the old text." not in prompts[0] and "Guard untested" in prompts[0]
+
+
 def test_a_dropped_comment_cant_be_rechecked_again(app, review):
     comment = comment_of(app)
     app.recheck(key(1), "s", comment)

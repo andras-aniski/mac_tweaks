@@ -427,7 +427,7 @@ def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():
         with open(cr.os.path.join(cr.COPILOT_DIR, ".github", "agents", f"{agent}.agent.md")) as f:
             assert f"\nname: {agent}\n" in f.read()
     assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.CHECKERS)
-    assert set(pr_reviewer.ReviewWindow.VERDICTS) == set(cr.VERDICTS)
+    assert set(pr_reviewer.ReviewWindow.VERDICTS) == set(cr.VERDICTS) | {cr.CORRECTED_BY_CLAUDE}
     full = cr.review_prompt("acme/web#1", "origin/main")
     assert all(f"`{source}`" in full for source in pr_reviewer.ReviewWindow.SOURCES)
 

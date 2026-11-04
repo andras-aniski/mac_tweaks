@@ -72,7 +72,7 @@ def test_an_explanation_runs_with_the_settings_and_is_kept(app, review):
     comment = dict(COMMENT)
     assert app.explanation(key(1), "s", comment)["status"] is None
     app.explain(key(1), "s", comment)
-    assert review == [{"cid": "0", "model": "sonnet", "effort": "high", "context": "200k", "account": None,
+    assert review == [{"cid": "0", "model": "sonnet", "effort": "high", "context": "200k", "account": None, "rechecked": None,
                        "sources": m.ReviewWindow.SOURCES}]
     assert app.explanation(key(1), "s", comment)["status"] == "running"
     app.explain(key(1), "s", comment)  # clicked again while it runs: nothing new starts
@@ -241,7 +241,11 @@ def test_claude_runs_read_only_on_the_subscription(tmp_path, monkeypatch):
     prompt = cmd[cmd.index("-p") + 1]
     assert "[MUST-FIX] A sale price of 0 falls back to the full price\nFile: src/cart/total.ts, line 15\n" \
            "Raised by: the Technical correctness check\n\nUse `??` instead of `||`." in prompt
-    assert "acme/web#1" in prompt and "{{" not in prompt
+    assert "acme/web#1" in prompt and "{{" not in prompt and "Copilot" not in prompt
+
+    claude_explain.start(key(1), str(tmp_path), "3", COMMENT, rechecked={"concern": "Overstated.", "reason": "It holds."})
+    prompt = runs[-1][0][runs[-1][0].index("-p") + 1]
+    assert "The concern: Overstated." in prompt and "<copilot-reason>\nIt holds.\n</copilot-reason>" in prompt
 
     claude_explain.start(key(1), str(tmp_path), "3", COMMENT, model="opus", context="200k",
                          account="~/.claude-personal")
