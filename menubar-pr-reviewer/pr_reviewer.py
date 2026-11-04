@@ -56,7 +56,6 @@ from AppKit import (
     NSImageSymbolConfiguration,
     NSImageView,
     NSItalicFontMask,
-    NSLineBreakByTruncatingHead,
     NSLineBreakByTruncatingTail,
     NSMenu,
     NSMaxXEdge,
@@ -286,13 +285,20 @@ def subtitled(title, segments):
 # --- PR row ------------------------------------------------------------------
 
 ROW_WIDTH = 600
-ROW_HEIGHT = 40
+ROW_HEIGHT = 40  # one line each; longer text wraps and makes the row taller
+TITLE_LINE = 18
+DETAIL_LINE = 15
 ROW_INSET = 5  # the hover highlight, like the native menu selection
 TEXT_X = 34
 
 
+def unbroken(text):
+    """Text of items joined by " · " that only wraps between the items."""
+    return " · ".join(item.replace(" ", "\u00a0") for item in text.split(" · "))
+
+
 class PRRowView(NSView):
-    """A two-line menu row with a link to GitHub and buttons on the right. Clicking anywhere else calls on_open.
+    """A menu row with a link to GitHub and buttons on the right. Clicking anywhere else calls on_open.
 
     Menu items with a view get no highlight or click handling from the menu, so this does both.
     """
@@ -305,12 +311,12 @@ class PRRowView(NSView):
         """buttons: [(title, callback)], left to right."""
         self.on_open, self.on_github = on_open, on_github
         self.hover = False
-        self.segments = []
+        self.who, self.status, self.status_below = "", [], False
         self.button_colors = {}
         self.setAutoresizingMask_(NSViewWidthSizable)
 
         self.led = NSImageView.imageViewWithImage_(led_image(GRAY))
-        self.led.setFrame_(NSMakeRect(TEXT_X - 18, (ROW_HEIGHT - LED_SIZE) / 2, LED_SIZE, LED_SIZE))
+        self.led.setFrameSize_(NSMakeSize(LED_SIZE, LED_SIZE))
         self.addSubview_(self.led)
 
         self.link = NSButton.buttonWithTitle_target_action_(self.LINK_TITLE, self, "linkClicked:")
@@ -335,8 +341,8 @@ class PRRowView(NSView):
             self.addSubview_(button)
             self.buttons.append(button)
 
-        self.title_label = self._label(NSMakeRect(TEXT_X, 3, 0, 18))
-        self.detail_label = self._label(NSMakeRect(TEXT_X, 21, 0, 15))
+        self.title_label = self._label()
+        self.detail_label = self._label()
         self.title_label.setFont_(NSFont.menuFontOfSize_(0))
         self.detail_label.setFont_(NSFont.menuFontOfSize_(NSFont.smallSystemFontSize()))
         self._layout()
@@ -348,17 +354,44 @@ class PRRowView(NSView):
 
     @objc.python_method
     def _layout(self):
-        """The buttons right-aligned, the labels in the rest."""
-        x = self.frame().size.width - 14 - sum(b.frame().size.width + 4 for b in self.buttons) + 4
+        """The buttons right-aligned, the labels wrapped in the rest, the row as tall as they need."""
+        row_width = self.frame().size.width
+        x = row_width - 14 - sum(b.frame().size.width + 4 for b in self.buttons) + 4
         link = self.link.frame().size
         right = x - 4 - link.width
-        self.link.setFrameOrigin_(NSMakePoint(right, (ROW_HEIGHT - link.height) / 2))
+        width = right - 6 - TEXT_X
+        self._fit_detail(width)
+        title = max(TITLE_LINE, self._text_height(self.title_label, width))
+        detail = max(DETAIL_LINE, self._text_height(self.detail_label, width))
+        height = 3 + title + detail + 4
+        self.setFrameSize_(NSMakeSize(row_width, height))  # a menu follows its views' size, also while it's open
+        self.title_label.setFrame_(NSMakeRect(TEXT_X, 3, width, title))
+        self.detail_label.setFrame_(NSMakeRect(TEXT_X, 3 + title, width, detail))
+        self.led.setFrameOrigin_(NSMakePoint(TEXT_X - 18, (height - LED_SIZE) / 2))
+        self.link.setFrameOrigin_(NSMakePoint(right, (height - link.height) / 2))
         for button in self.buttons:
             size = button.frame().size
-            button.setFrameOrigin_(NSMakePoint(x, (ROW_HEIGHT - size.height) / 2))
+            button.setFrameOrigin_(NSMakePoint(x, (height - size.height) / 2))
             x += size.width + 4
-        for label in (self.title_label, self.detail_label):
-            label.setFrameSize_(NSMakeSize(right - 6 - TEXT_X, label.frame().size.height))
+
+    @objc.python_method
+    def _fit_detail(self, width):
+        """Who and the status on one line if they fit, otherwise the status on a line of its own."""
+        self.status_below = False
+        self._color_detail()
+        if self.status and self._text_height(self.detail_label, width) > DETAIL_LINE:
+            self.status_below = True
+            self._color_detail()
+
+    @objc.python_method
+    def _text_height(self, label, width):
+        return label.cell().cellSizeForBounds_(NSMakeRect(0, 0, width, 10000)).height
+
+    def resizeSubviewsWithOldSize_(self, old):
+        # a wider item in the menu widens this row: more room, so fewer lines
+        objc.super(PRRowView, self).resizeSubviewsWithOldSize_(old)
+        if self.frame().size.width != old.width:
+            self._layout()
 
     @objc.python_method
     def set_button(self, index, title, rgb=None):
@@ -381,21 +414,21 @@ class PRRowView(NSView):
         self._layout()
 
     @objc.python_method
-    def _label(self, frame):
-        label = NSTextField.labelWithString_("")
-        label.setFrame_(frame)
-        label.setLineBreakMode_(NSLineBreakByTruncatingTail)
-        label.setAutoresizingMask_(NSViewWidthSizable)
+    def _label(self):
+        label = NSTextField.wrappingLabelWithString_("")
+        label.setSelectable_(False)
         self.addSubview_(label)
         return label
 
     @objc.python_method
-    def fill(self, title, segments, led):
-        """segments: the second line, as [(text, rgb or None for the secondary color)]."""
+    def fill(self, title, who, status, led):
+        """who: the repo, author and date. status: what follows, as [(text, rgb or None for the secondary color)],
+        the first starting with " · "."""
         self.title_label.setStringValue_(title)
-        self.segments = segments
+        self.who, self.status, self.status_below = who, status, False  # _layout decides again
         self.led.setImage_(led_image(led))
         self._color_text()
+        self._layout()
 
     @objc.python_method
     def _color_link(self):
@@ -412,15 +445,20 @@ class PRRowView(NSView):
         self._color_link()
         selected = NSColor.selectedMenuItemTextColor()
         self.title_label.setTextColor_(selected if self.hover else NSColor.labelColor())
+        self._color_detail()
+
+    @objc.python_method
+    def _color_detail(self):
+        selected = NSColor.selectedMenuItemTextColor()
         font = self.detail_label.font()
-        # too long: cut the repo at the start, so the review's status at the end stays readable
-        style = NSMutableParagraphStyle.alloc().init()
-        style.setLineBreakMode_(NSLineBreakByTruncatingHead)
+        segments = [(self.who, None)] + self.status
+        if self.status_below:
+            segments[1] = ("\n" + segments[1][0].removeprefix(" · "), segments[1][1])
         detail = NSMutableAttributedString.alloc().init()
-        for text, rgb in self.segments:
+        for text, rgb in segments:
             c = selected if self.hover else color(rgb) if rgb else NSColor.secondaryLabelColor()
             detail.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
-                text, {NSFontAttributeName: font, NSForegroundColorAttributeName: c, NSParagraphStyleAttributeName: style}
+                unbroken(text), {NSFontAttributeName: font, NSForegroundColorAttributeName: c}
             ))
         self.detail_label.setAttributedStringValue_(detail)
 
@@ -1842,10 +1880,6 @@ def duration(seconds):
     return f"{days}d {hours}h" if days < 7 and hours else f"{days}d"
 
 
-def short(title):
-    return title if len(title) <= 60 else title[:59] + "…"
-
-
 def notify(title, message, on_click=None):
     """A notification, or with on_click, a banner of the app's own that runs it when clicked: clicking an osascript
     notification only opens Script Editor."""
@@ -2452,7 +2486,7 @@ class PRReviewerApp(rumps.App):
             tracked = self._tracked()
             item = rumps.MenuItem(f"Ignored ({len(ignored)})")
             item.update([rumps.MenuItem("Click one to put it back in To review")] + [
-                rumps.MenuItem(f'{key} {short(tracked[key]["title"])}', callback=partial(self.unignore, key))
+                rumps.MenuItem(f'{key} {tracked[key]["title"]}', callback=partial(self.unignore, key))
                 for key in ignored
             ])
             items.append(item)
@@ -2462,7 +2496,7 @@ class PRReviewerApp(rumps.App):
             item = rumps.MenuItem(f"Approved ({len(approved)})")
             for key in approved:
                 self.approved_items[key] = rumps.MenuItem(
-                    f'{key} {short(tracked[key]["title"])}', callback=partial(self._open_pr, key)
+                    f'{key} {tracked[key]["title"]}', callback=partial(self._open_pr, key)
                 )
             item.update([rumps.MenuItem("Click one to open it")] + list(self.approved_items.values()))
             items.append(item)
@@ -2499,34 +2533,33 @@ class PRReviewerApp(rumps.App):
                 cls._forget_items(item)
 
     def _fill_row(self, row, key, pr, reviewed, now):
-        title = f'#{pr["number"]} {short(pr["title"])}'
-        detail = [(f'{key.split("#")[0]} · {pr["author"]} · ', None)]
+        title = f'#{pr["number"]} {pr["title"]}'
+        who = f'{key.split("#")[0]} · {pr["author"]}'
         job = self.state["reviews"].get(key)
         row.set_button(0, *self._review_button(job, self._budget_used_up()))
         if not reviewed and not back_to_review(pr):
-            if job:  # room for the review's status
-                detail[-1] = (detail[-1][0].removesuffix(" · "), None)
+            if job:  # its status says more than when the PR got ready
+                status = self._review_detail(job, pr, now)
             else:
-                detail.append((f'ready {duration(now - pr["ready"])} ago', None))
-                detail += self._auto_detail(key, pr, now)
-            detail += self._review_detail(job, pr, now)
-            row.fill(title, detail, ORANGE)
+                who += f' · ready {duration(now - pr["ready"])} ago'
+                status = self._auto_detail(key, pr, now)
+            row.fill(title, who, status, ORANGE)
             return
         label, led = REVIEW_STATES[pr["review"]["state"]]
-        detail.append((f'{label} {duration(now - pr["review"]["at"])} ago', None))
+        who += f' · {label} {duration(now - pr["review"]["at"])} ago'
         resolved, total = pr["threads"]
+        status = []
         if total:
-            detail.append((" · ", None))
-            detail.append((f"{resolved}/{total} resolved", GREEN if resolved == total else None))
-        detail += self._review_detail(job, pr, now)
+            status += [(" · ", None), (f"{resolved}/{total} resolved", GREEN if resolved == total else None)]
+        status += self._review_detail(job, pr, now)
         if not reviewed:  # back in To review
             row.set_button(1, *(("Approving…", ORANGE) if key in self.approving else ("Approve",)))
-            detail.append((f" · {back_to_review(pr)}", GREEN))
+            status.append((f" · {back_to_review(pr)}", GREEN))
             if not job:
-                detail += self._auto_detail(key, pr, now)
-            row.fill(title, detail, ORANGE)
+                status += self._auto_detail(key, pr, now)
+            row.fill(title, who, status, ORANGE)
             return
-        row.fill(title, detail, led)
+        row.fill(title, who, status, led)
 
     def _budget_used_up(self):
         budget = self.config.get("monthly_budget")
