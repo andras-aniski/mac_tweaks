@@ -16,6 +16,9 @@ class Window:
     def set_pushing(self, pushing, approve=False):
         self.pushing.append((pushing, approve))
 
+    def set_approving(self, state):
+        pass
+
     def close(self):
         pass
 
@@ -79,3 +82,19 @@ def test_the_review_payload_approves(monkeypatch, tmp_path):
     (tmp_path / "context" / "diff.patch").write_text("")
     m.copilot_review.push(key(1), str(tmp_path), "abc", [], "t", approve=True)
     assert sent == [{"commit_id": "abc", "event": "APPROVE", "comments": []}]
+
+
+def test_approve_counts_the_comments_left_in_the_window(app, github, monkeypatch):
+    texts = []
+    monkeypatch.setattr(m.rumps, "alert", lambda title, text, **kw: texts.append(text) or 1)
+    app.windows[key(1)].comments = [COMMENT]  # it opened with two: a re-check dropped one
+    app._approve(key(1))
+    assert texts == ["The 1 comment from this review isn't pushed. You can still push or discard them afterwards."]
+    assert key(1) in app.state["reviews"]  # the comment stays, to push or discard
+
+
+def test_approve_ends_a_review_whose_comments_were_all_dropped(app, github):
+    app.windows[key(1)].comments = []
+    app._approve(key(1))
+    assert github["alerts"] == [] and github["reviews"] == [("approve", "reviewed")]
+    assert key(1) not in app.state["reviews"]

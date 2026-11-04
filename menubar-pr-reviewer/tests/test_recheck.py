@@ -473,3 +473,35 @@ def test_the_checks_colours_can_be_changed(app):
     m.save_config(dict(m.load_config(), copilot_agent_colors={"prr-code": "red", "prr-gone": "#FFFFFF",
                                                               "prr-docs": "#112233"}))
     assert m.load_config()["copilot_agent_colors"] == {"prr-docs": "#112233"}
+
+
+def open_window(comments, past=None):
+    """A ReviewWindow of these comments as its methods see it, without AppKit."""
+    class Label:
+        def setStringValue_(self, text):
+            self.text = text
+
+    window = m.ReviewWindow.__new__(m.ReviewWindow)
+    window.__dict__.update(
+        pr={"author": "ann"}, aic={"total": 1.5}, stale=False, past=past, sub=Label(), pane=None,
+        comments=list(comments), result={"comments": list(comments)}, picked=[True] * len(comments),
+        doubted=set(), unticked=set(), editing={}, editors={}, _rebuild=lambda: None,
+        actions={"explanation": lambda c: {"status": "done", "stale": False, "verdict": None}})
+    return window
+
+
+def test_the_window_counts_what_is_left_once_a_recheck_drops_a_comment():
+    comments = [dict(c, id=i) for i, c in enumerate(COMMENTS)]
+    window = open_window(comments)
+    assert window._subtitle() == "by ann · 2 comments to push · 1.5 AI credits in total"
+    window.result["comments"].pop(0)
+    window.result_changed()
+    assert window.sub.text == "by ann · 1 comment to push · 1.5 AI credits in total"
+    window.result["comments"].pop(0)
+    window.result_changed()
+    assert window.sub.text == "by ann · Nothing to push · 1.5 AI credits in total"
+
+
+def test_a_past_review_says_what_became_of_it():
+    window = open_window([dict(COMMENTS[0], id=0)], past={"line": "approved"})
+    assert window._subtitle() == "by ann · approved · 1.5 AI credits in total"

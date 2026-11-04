@@ -713,6 +713,7 @@ class ReviewWindow:
     def __init__(self, key, pr, result, fresh, skipped, inline, aic, actions, stale=False, summary_new=True,
                  code=None, colors=None, past=None):
         self.past = past
+        self.pr, self.stale = pr, stale
         self.targets = []  # the buttons' targets: NSButton doesn't retain them
         self.colors = colors or {}  # source name -> rgb: the checks' colours
         self.row_targets = []  # the same for the buttons in the rows, which are made again on each change
@@ -764,11 +765,7 @@ class ReviewWindow:
         heading.setFrame_(NSMakeRect(20, h - 38, w - 52 - link_w, 20))
         heading.setAutoresizingMask_(NSViewMinYMargin)
         view.addSubview_(heading)
-        count = f'{len(fresh)} comment{"s" if len(fresh) != 1 else ""} to push' if fresh else "Nothing to push"
-        if past:
-            count = past["line"]
-        sub = NSTextField.labelWithString_(f'by {pr["author"]} · {count} · {aic["total"]:.1f} AI credits in total'
-                                           + (" · ⚠︎ new commits since this review" if stale else ""))
+        sub = self.sub = NSTextField.labelWithString_(self._subtitle())
         sub.setTextColor_(NSColor.secondaryLabelColor())
         sub.setFrame_(NSMakeRect(20, h - 60, w - 40, 18))
         sub.setAutoresizingMask_(NSViewMinYMargin)
@@ -1326,6 +1323,15 @@ class ReviewWindow:
             NSBeep()
         self.explanation_changed()
 
+    def _subtitle(self):
+        """The line under the PR's title."""
+        n = len(self.comments)
+        count = f'{n} comment{"s" if n != 1 else ""} to push' if n else "Nothing to push"
+        if self.past:
+            count = self.past["line"]
+        return (f'by {self.pr["author"]} · {count} · {self.aic["total"]:.1f} AI credits in total'
+                + (" · ⚠︎ new commits since this review" if self.stale else ""))
+
     def result_changed(self):
         """A re-check corrected a comment in self.result, or dropped one: show what's
         left, keeping the ticks and the drafts being edited."""
@@ -1339,6 +1345,7 @@ class ReviewWindow:
         self.editing = {**({None: self.editing[None]} if None in self.editing else {}),
                         **{i: self.editing[old[id(c)]] for i, c in enumerate(kept) if old[id(c)] in self.editing}}
         self.comments = kept
+        self.sub.setStringValue_(self._subtitle())
         self.explanation_changed()
 
     def _again(self):
@@ -3005,7 +3012,7 @@ class PRReviewerApp(rumps.App):
                            if os.path.exists(p)), None)
         window = ReviewWindow(key, pr, result, fresh, skipped, inline, job["credits"], {
             "push": partial(self._push_review, key) if fresh else None,
-            "approve": partial(self._approve, key, len(fresh)),
+            "approve": partial(self._approve, key),
             "discard": partial(self._discard_review, key),
             "open": partial(webbrowser.open, pr["url"]),
             "session": partial(subprocess.Popen, ["open", "-e", transcript]) if transcript else None,
@@ -3431,13 +3438,14 @@ class PRReviewerApp(rumps.App):
         self.next_poll_at = 0  # the rest of what changed on GitHub
         self._render()
 
-    def _approve(self, key, unpushed, latest=False):
+    def _approve(self, key, latest=False):
         """Approve the PR at the commit Copilot reviewed; latest: at its latest commit, after I agreed to that.
         The comments stay, to push or discard."""
         window = self.windows.get(key)
         job = self.state["reviews"].get(key)
         if not window or not job:
             return
+        unpushed = len(window.comments)  # as they are now: a re-check may have dropped some since it opened
         comments = "1 comment from this review isn't" if unpushed == 1 else f"{unpushed} comments from this review aren't"
         if unpushed and not latest and rumps.alert(
             f"Approve {key}?",
@@ -3453,7 +3461,7 @@ class PRReviewerApp(rumps.App):
                 if not latest:
                     head = copilot_review.head_sha(key, token)
                     if head != job["head"]:
-                        AppHelper.callAfter(self._approve_moved, key, unpushed, job["head"], head)
+                        AppHelper.callAfter(self._approve_moved, key, job["head"], head)
                         return
                 copilot_review.approve(key, None if latest else job["head"], token)
             except urllib.error.HTTPError as e:
@@ -3466,7 +3474,7 @@ class PRReviewerApp(rumps.App):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _approve_moved(self, key, unpushed, reviewed, head):
+    def _approve_moved(self, key, reviewed, head):
         """The PR got new commits since the review: approving the reviewed commit fails, so ask about the latest."""
         window = self.windows.get(key)
         if window:
@@ -3477,7 +3485,7 @@ class PRReviewerApp(rumps.App):
             "Its changes since the review weren't reviewed. Or discard this review and review it again.",
             ok="Approve anyway", cancel="Cancel",
         ) == 1:
-            self._approve(key, unpushed, latest=True)
+            self._approve(key, latest=True)
 
     def _approve_failed(self, key, error):
         window = self.windows.get(key)
