@@ -122,7 +122,7 @@ def github(monkeypatch, app):
     calls = {"push": [], "approve": [], "head": "reviewed"}
     cr = m.copilot_review
     monkeypatch.setattr(cr, "read_result", lambda workdir: {"summary": "Looks fine.", "comments": [
-        {"severity": "SHOULD-FIX", "title": "t", "path": None, "line": None, "body": "b", "source": "code"}]})
+        {"id": 0, "severity": "SHOULD-FIX", "title": "t", "path": None, "line": None, "body": "b", "source": "code"}]})
     monkeypatch.setattr(cr, "to_push", lambda k, comments, token, summary=None: (comments, 0, summary))
     monkeypatch.setattr(cr, "push", lambda k, workdir, head, comments, token, summary=None:
                         calls["push"].append((k, len(comments), summary)))

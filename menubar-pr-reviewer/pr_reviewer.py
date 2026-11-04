@@ -23,6 +23,7 @@ import banner
 import claude_explain
 import copilot_review
 import history
+import past_reviews
 import settings_view
 import stats_view
 from AppKit import (
@@ -291,15 +292,18 @@ TEXT_X = 34
 
 
 class PRRowView(NSView):
-    """A two-line menu row with buttons on the right. Clicking anywhere else opens the PR.
+    """A two-line menu row with a link to GitHub and buttons on the right. Clicking anywhere else calls on_open.
 
     Menu items with a view get no highlight or click handling from the menu, so this does both.
     """
 
+    LINK_TITLE = "↗"
+    LINK_W = 24  # wider than the arrow: a click that just misses it would open the past review instead
+
     @objc.python_method
-    def setup(self, on_open, buttons):
+    def setup(self, on_open, buttons, on_github):
         """buttons: [(title, callback)], left to right."""
-        self.on_open = on_open
+        self.on_open, self.on_github = on_open, on_github
         self.hover = False
         self.segments = []
         self.button_colors = {}
@@ -308,6 +312,14 @@ class PRRowView(NSView):
         self.led = NSImageView.imageViewWithImage_(led_image(GRAY))
         self.led.setFrame_(NSMakeRect(TEXT_X - 18, (ROW_HEIGHT - LED_SIZE) / 2, LED_SIZE, LED_SIZE))
         self.addSubview_(self.led)
+
+        self.link = NSButton.buttonWithTitle_target_action_(self.LINK_TITLE, self, "linkClicked:")
+        self.link.setBordered_(False)
+        self.link.setRefusesFirstResponder_(True)
+        self.link.setAccessibilityLabel_("Open on GitHub")
+        self.link.setAutoresizingMask_(NSViewMinXMargin)
+        self.addSubview_(self.link)
+        self._color_link()
 
         self.callbacks = [callback for _, callback in buttons]
         self.buttons = []
@@ -338,7 +350,9 @@ class PRRowView(NSView):
     def _layout(self):
         """The buttons right-aligned, the labels in the rest."""
         x = self.frame().size.width - 14 - sum(b.frame().size.width + 4 for b in self.buttons) + 4
-        right = x
+        link = self.link.frame().size
+        right = x - 4 - link.width
+        self.link.setFrameOrigin_(NSMakePoint(right, (ROW_HEIGHT - link.height) / 2))
         for button in self.buttons:
             size = button.frame().size
             button.setFrameOrigin_(NSMakePoint(x, (ROW_HEIGHT - size.height) / 2))
@@ -384,7 +398,18 @@ class PRRowView(NSView):
         self._color_text()
 
     @objc.python_method
+    def _color_link(self):
+        """The link's colour, or the highlight's text colour, on which it stays readable."""
+        self.link.setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_(self.LINK_TITLE, {
+            NSFontAttributeName: NSFont.systemFontOfSize_(13),
+            NSForegroundColorAttributeName: NSColor.selectedMenuItemTextColor() if self.hover else NSColor.linkColor(),
+        }))
+        self.link.sizeToFit()
+        self.link.setFrameSize_(NSMakeSize(self.LINK_W, self.link.frame().size.height))
+
+    @objc.python_method
     def _color_text(self):
+        self._color_link()
         selected = NSColor.selectedMenuItemTextColor()
         self.title_label.setTextColor_(selected if self.hover else NSColor.labelColor())
         font = self.detail_label.font()
@@ -448,6 +473,9 @@ class PRRowView(NSView):
     def mouseUp_(self, event):
         self._close_menu_then(self.on_open)
 
+    def linkClicked_(self, sender):
+        AppHelper.callAfter(self._close_menu_then, self.on_github)
+
     def buttonClicked_(self, sender):
         """Run the button's callback with the menu still open. If it returns a function (one that shows a dialog
         or a window), close the menu and run that."""
@@ -461,11 +489,11 @@ class PRRowView(NSView):
         AppHelper.callAfter(run)  # performSelectorOnMainThread: runs while the menu is tracking too
 
 
-def pr_row_item(key, on_open, buttons):
+def pr_row_item(key, on_open, buttons, on_github):
     # placeholder title: rumps keys items by title and skips duplicates
     item = rumps.MenuItem(key)
     row = PRRowView.alloc().initWithFrame_(NSMakeRect(0, 0, ROW_WIDTH, ROW_HEIGHT))
-    row.setup(on_open, buttons)
+    row.setup(on_open, buttons, on_github)
     item._menuitem.setView_(row)
     return item
 
@@ -632,6 +660,8 @@ class ReviewWindow:
               "explain": fn(comment), "stop_explain": fn(comment), "explanation": fn(comment) -> dict, see
               PRReviewerApp.explanation}
     code: {(path, line): rows}, the code each comment is about, from copilot_review.code_excerpts
+    past: for a review that has ended, {"pushed": comment ids, "summary_pushed", "line": what became of it}: read-only,
+    its actions only "open" and "explanation"
     """
 
     WIDTH, HEIGHT = 760, 600
@@ -642,7 +672,8 @@ class ReviewWindow:
                 "question": "made a question in verification"}
 
     def __init__(self, key, pr, result, fresh, skipped, inline, aic, actions, stale=False, summary_new=True,
-                 code=None, colors=None):
+                 code=None, colors=None, past=None):
+        self.past = past
         self.targets = []  # the buttons' targets: NSButton doesn't retain them
         self.colors = colors or {}  # source name -> rgb: the checks' colours
         self.row_targets = []  # the same for the buttons in the rows, which are made again on each change
@@ -664,7 +695,7 @@ class ReviewWindow:
         self.summary_pushable = bool(self.summary) and summary_new and bool(actions.get("push"))
         self.summary_picked = False
         # the comments on the left; the explanation pane at the right of them, always there
-        full = self.WIDTH + (self.PANE_W if actions.get("explain") else 0)
+        full = self.WIDTH + (self.PANE_W if actions.get("explanation") else 0)
         self.window = ReturnWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, full, self.HEIGHT),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable,
@@ -672,7 +703,7 @@ class ReviewWindow:
             False,
         )
         self.window.setReleasedWhenClosed_(False)
-        self.window.setTitle_(f"Review of {key}")
+        self.window.setTitle_(f"Past review of {key}" if past else f"Review of {key}")
         self.window.setContentMinSize_(NSMakeSize(full, 360))
         self.window.setContentMaxSize_(NSMakeSize(full, 4000))  # fixed width: the rows are laid out for it
         w, h = self.WIDTH, self.HEIGHT
@@ -695,6 +726,8 @@ class ReviewWindow:
         heading.setAutoresizingMask_(NSViewMinYMargin)
         view.addSubview_(heading)
         count = f'{len(fresh)} comment{"s" if len(fresh) != 1 else ""} to push' if fresh else "Nothing to push"
+        if past:
+            count = past["line"]
         sub = NSTextField.labelWithString_(f'by {pr["author"]} · {count} · {aic["total"]:.1f} AI credits in total'
                                            + (" · ⚠︎ new commits since this review" if stale else ""))
         sub.setTextColor_(NSColor.secondaryLabelColor())
@@ -712,7 +745,7 @@ class ReviewWindow:
 
         self.right = []  # right to left: Push, Approve, Close; laid out again when Push's title changes
         for title, action in (("Push", "push"), ("Approve", "approve"), ("Close", "close")):
-            if action == "push" and not actions.get("push"):
+            if action != "close" and not actions.get(action):
                 continue
             button = self._push_button() if action == "push" else self._button(title, action)
             button.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxYMargin)
@@ -729,14 +762,14 @@ class ReviewWindow:
             self._layout_right()
         x = 20
         for title, action in (("Discard review", "discard"), ("Copilot session", "session")):
-            if action == "session" and not actions.get("session"):
+            if not actions.get(action):
                 continue
             button = self._button(title, action)
             button.setFrameOrigin_(NSMakePoint(x, 14))
             button.setAutoresizingMask_(NSViewMaxXMargin | NSViewMaxYMargin)
             view.addSubview_(button)
             x += button.frame().size.width + 8
-        if actions.get("explain"):
+        if actions.get("explanation"):
             self._build_pane()
             self._fill_pane()
 
@@ -751,7 +784,7 @@ class ReviewWindow:
         skipped, inline, aic = self.skipped, self.inline, self.aic
         self.row_targets, self.editors = [], {}
         editable = bool(self.actions.get("push"))
-        explains = bool(self.actions.get("explain"))
+        explains = bool(self.actions.get("explanation"))
 
         def block(text, x, right=0, on_click=None):
             nonlocal y
@@ -762,12 +795,13 @@ class ReviewWindow:
         def row_links(index):
             """Explain and Edit, at the end of the row's first line; returns the room they take."""
             links = []
-            if index is not None and self.actions.get("explain"):
+            if index is not None and explains:
                 c = self.comments[index]
                 status = self.actions["explanation"](c)["status"]
                 title = {"preparing": "Explaining…", "running": "Explaining…", "done": "Explanation"}.get(status,
                                                                                                          "Explain")
-                links.append((title, partial(AppHelper.callAfter, self.show_explanation, c)))
+                if not self.past or status == "done":  # a past review can't start one
+                    links.append((title, partial(AppHelper.callAfter, self.show_explanation, c)))
             if editable:
                 links.append(("Edit", partial(AppHelper.callAfter, self._edit, index)))
             right = width - pad
@@ -872,19 +906,26 @@ class ReviewWindow:
                     block(heading.add("\n").markdown(self.summary), indent, right)
             else:
                 note = "" if self.summary_new else "  ·  already on the PR"
+                if self.past:
+                    note = "  ·  pushed" if self.past.get("summary_pushed") else "  ·  not pushed"
                 block(RichText().add("Summary", RichText().bold).add(note + "\n", RichText().small, secondary)
                       .markdown(self.summary), pad)
             y += 18
-        block(RichText().add(f"Comments to push ({len(self.comments)})\n", RichText().bold)
+        block(RichText().add(f'{"Comments" if self.past else "Comments to push"} ({len(self.comments)})\n',
+                             RichText().bold)
               .add(f"{skipped} more {'are' if skipped != 1 else 'is'} already on the PR and left out.\n"
                    if skipped else "", RichText().small, secondary)
-              .add("" if self.comments else "None: there is nothing to push.\n", None, secondary), pad)
+              .add("" if self.comments else "None.\n" if self.past else "None: there is nothing to push.\n", None,
+                   secondary), pad)
         for i, c in enumerate(self.comments):
             y += 12
             top = y
-            checkbox(i, self.picked[i])
-            extra = ["goes in the review's text: the line isn't in the diff"] \
-                if c["path"] and not any(c is d for d in inline) else []
+            if self.past:
+                extra = ["pushed" if c["id"] in self.past["pushed"] else "not pushed"]
+            else:
+                checkbox(i, self.picked[i])
+                extra = ["goes in the review's text: the line isn't in the diff"] \
+                    if c["path"] and not any(c is d for d in inline) else []
             code = self.code.get((c["path"], c["line"]))
             if i in self.editing:
                 heading = self._add_where(RichText(), c, extra)
@@ -981,7 +1022,7 @@ class ReviewWindow:
     def show_explanation(self, c):
         """Show the comment's explanation in the pane, and start one if it has none yet. A click on the comment,
         or its Explain link, does this."""
-        if self.actions["explanation"](c)["status"] is None:
+        if self.actions["explanation"](c)["status"] is None and not self.past:
             self.actions["explain"](c)
         changed, self.explaining = self.explaining is not c, c
         if changed:
@@ -1098,6 +1139,9 @@ class ReviewWindow:
 
     def _layout_explain_all(self):
         """Explain all, at the right of the pane's title, with how many it would explain; greyed out at none."""
+        if self.past:
+            self.pane["explain_all"].setHidden_(True)
+            return
         button, n = self.pane["explain_all"], len(self._unexplained())
         button.setTitle_(f"Explain all ({n})" if n else "Explain all")
         button.setEnabled_(n > 0)
@@ -1114,7 +1158,7 @@ class ReviewWindow:
         if info["status"] != "done" or info["stale"]:
             return None
         if not info["verdict"]:  # e.g. one explained before verdicts: not a pass
-            return "explanation without a verdict: explain again", GRAY
+            return "explanation without a verdict" + ("" if info.get("past") else ": explain again"), GRAY
         label, rgb = {"correct": ("explanation agrees", GREEN), "partly": ("explanation: partly correct", AMBER),
                       "incorrect": ("explanation: incorrect", RED)}[info["verdict"]]
         if recheck.get("outcome") == "kept":
@@ -1144,7 +1188,8 @@ class ReviewWindow:
         secondary = NSColor.secondaryLabelColor()
         self._layout_explain_all()
         if c is None:
-            text = RichText().add("Click a comment to have Claude explain it: what's wrong, why it matters, how the "
+            text = RichText().add("Click a comment to read its explanation, if it has one." if self.past else
+                                  "Click a comment to have Claude explain it: what's wrong, why it matters, how the "
                                   "fix works, and why it was suggested.", None, secondary)
             self.pane["text"].textStorage().setAttributedString_(text.text)
             self.pane["meta"].setStringValue_("")
@@ -1161,21 +1206,24 @@ class ReviewWindow:
                      "look at other comments or close the window meanwhile.", None, secondary)
         elif status == "failed":
             text.add("Couldn't explain it. ", RichText().bold, NSColor.systemRedColor()).add(info["error"] or "")
+        elif self.past and status is None:
+            text.add("This comment wasn't explained before the review ended.", None, secondary)
         elif status == "done":
             concern = self._concern(info)
             if concern:  # the reason first, in the colour of its mark
                 text.callout("Concern: ", concern[0], concern[1]).add("\n")
             if info["stale"]:
-                text.add("The comment was edited after this explanation. Click Explain again for one of the new "
-                         "text.\n\n", RichText().small, NSColor.systemOrangeColor())
-            elif not info["verdict"]:
+                text.add("The comment was edited after this explanation."
+                         + ("" if self.past else " Click Explain again for one of the new text.") + "\n\n",
+                         RichText().small, NSColor.systemOrangeColor())
+            elif not info["verdict"] and not self.past:
                 text.add("This explanation doesn't end with a verdict (it may be from before they were added), so "
                          "the comment has no colour mark. Click Explain again for one.\n\n", RichText().small,
                          NSColor.systemOrangeColor())
             text.markdown(info["text"])
         recheck = info["recheck"]
         questioned = status == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
-        self._recheck_section(text, recheck, questioned)
+        self._recheck_section(text, recheck, questioned and not self.past)
         self.pane["text"].textStorage().setAttributedString_(text.text)
         if scroll:
             self.pane["text"].scrollPoint_(NSMakePoint(0, 0))
@@ -1186,9 +1234,9 @@ class ReviewWindow:
         again.sizeToFit()
         busy = bool(recheck) and recheck["status"] in ("preparing", "running")
         gone = not any(c is d for d in self.comments)  # e.g. a re-check dropped it: nothing left to act on
-        if gone and status not in ("preparing", "running"):
+        if self.past or gone and status not in ("preparing", "running"):
             again.setHidden_(True)
-        self.pane["recheck"].setHidden_(gone or not (questioned or busy))
+        self.pane["recheck"].setHidden_(bool(self.past) or gone or not (questioned or busy))
         self.pane["recheck"].setEnabled_(not busy)
 
     def _recheck_section(self, text, recheck, questioned):
@@ -1303,7 +1351,8 @@ class ReviewWindow:
         doc = self._rows()
         self.scroll.setDocumentView_(doc)
         doc.scrollPoint_(origin)
-        self._update_push()
+        if self.actions.get("push"):
+            self._update_push()
         if self.focus is not False and self.focus in self.editors:
             self.window.makeFirstResponder_(self.editors[self.focus]["body"])
         self.focus = False
@@ -1806,6 +1855,10 @@ def clones_dir():
     return os.path.join(os.path.dirname(CONFIG_PATH), "clones")
 
 
+def past_reviews_dir():
+    return os.path.join(os.path.dirname(CONFIG_PATH), "past-reviews")
+
+
 def load_config():
     """Raises ValueError if the file isn't a valid config."""
     try:
@@ -1975,7 +2028,8 @@ class PRReviewerApp(rumps.App):
         self.repo_items = {}  # repo key -> MenuItem
         self.stats_item = self.settings_item = self.status_item = None
         self.month_spent = 0.0
-        self.stats_window = self.prompt_window = self.settings_window = None
+        self.stats_window = self.prompt_window = self.settings_window = self.past_window = None
+        self.past_review_windows = {}  # session -> ReviewWindow
         self.timer = rumps.Timer(self.tick, 1)
         rumps.events.before_start.register(self._on_start)
 
@@ -2329,7 +2383,7 @@ class PRReviewerApp(rumps.App):
                     own = buttons
                 item = pr_row_item(key, partial(self._open_pr, key), [
                     (title, partial(callback, key)) for title, callback in own
-                ])
+                ], partial(self._open_on_github, key))
                 self.rows[key] = item._menuitem.view()
                 return item
 
@@ -2365,7 +2419,7 @@ class PRReviewerApp(rumps.App):
             item = rumps.MenuItem(f"Approved ({len(approved)})")
             for key in approved:
                 self.approved_items[key] = rumps.MenuItem(
-                    f'{key} {short(tracked[key]["title"])}', callback=partial(self._open, tracked[key]["url"])
+                    f'{key} {short(tracked[key]["title"])}', callback=partial(self._open_pr, key)
                 )
             item.update([rumps.MenuItem("Click one to open it")] + list(self.approved_items.values()))
             items.append(item)
@@ -2380,6 +2434,7 @@ class PRReviewerApp(rumps.App):
         if repos or custom:
             items.append(rumps.MenuItem("Refresh now", callback=self.refresh))
         items.append(rumps.MenuItem("Review a PR…", callback=self.review_pr))
+        items.append(rumps.MenuItem("Past reviews…", callback=self.show_past_reviews))
         items.append(self.stats_item)
         self.settings_item = rumps.MenuItem("Settings…", callback=self.show_settings)
         if not repos:
@@ -2515,7 +2570,15 @@ class PRReviewerApp(rumps.App):
     def _open(url, _):
         webbrowser.open(url)
 
-    def _open_pr(self, key):
+    def _open_pr(self, key, _=None):
+        """A click on a PR in the menu: its last past review, or the PR on GitHub when it has none."""
+        reviews = past_reviews.load_all(past_reviews_dir(), key)
+        if reviews:
+            self._open_past_review(reviews[0])
+        else:
+            self._open_on_github(key)
+
+    def _open_on_github(self, key):
         pr = self._tracked().get(key)
         if pr:
             webbrowser.open(pr["url"])
@@ -2684,7 +2747,8 @@ class PRReviewerApp(rumps.App):
                 fresh, skipped, summary = copilot_review.to_push(key, result["comments"], token, result["summary"])
                 if fresh or summary:
                     copilot_review.push(key, review_dir(key), job["head"], fresh, token, summary)
-                AppHelper.callAfter(self._pushed, key, len(fresh), skipped, True, bool(summary))
+                AppHelper.callAfter(self._pushed, key, len(fresh), skipped, True, bool(summary), False,
+                                    [c["id"] for c in fresh])
             except urllib.error.HTTPError as e:
                 AppHelper.callAfter(self._auto_failed, key, action, http_error_text(e))
             except Exception as e:
@@ -2738,7 +2802,9 @@ class PRReviewerApp(rumps.App):
             self._render()
 
     def _drop_review(self, key):
-        """Forget a review: stop its Copilot, close its window, delete its files. The caller saves the state."""
+        """Forget a review: stop its Copilot, close its window, delete its files, keeping what a finished one said
+        for Past reviews. The caller saves the state."""
+        past = self._past_review(key)
         job = self.state["reviews"].pop(key, None)
         self.procs.pop(key, None)
         window = self.windows.pop(key, None)
@@ -2759,10 +2825,77 @@ class PRReviewerApp(rumps.App):
 
         def cleanup():
             workdir = review_dir(key)
+            if past:
+                self._keep_review(key, past, workdir)
             copilot_review.remove_checkout(workdir)
             shutil.rmtree(workdir, ignore_errors=True)
 
         threading.Thread(target=cleanup, daemon=True).start()
+
+    def _past_review(self, key):
+        """What Past reviews keeps of a finished review, or None. Explanations and re-checks still running are lost
+        with it, and aren't kept as running. Nothing here may stop the review being dropped: right after a push, it
+        would be pushed again."""
+        job = self.state["reviews"].get(key)
+        if not job or job["status"] != "done":
+            return None
+        try:
+            result = copilot_review.read_result(review_dir(key))
+        except Exception:
+            return None  # its files are gone: nothing to keep
+        try:
+            explanations = {}
+            for c in result["comments"]:
+                info = self.explanation(key, job["session"], c)
+                if info["status"] == "done":
+                    recheck = info["recheck"] if (info["recheck"] or {}).get("status") == "done" else None
+                    explanations[str(c["id"])] = dict(info, recheck=recheck, past=True)
+            return {
+                "key": key, "session": job["session"], "title": job.get("title", ""), "author": job.get("author", ""),
+                "started": job["started"], "ended": time.time(), "head": job.get("head"),
+                "credits": job.get("credits") or {"total": 0.0, "agents": []}, "result": result,
+                "explanations": explanations, "code": [], "pushed": job.get("pushed", []),
+                "summary_pushed": job.get("summary_pushed", False), "approved": job.get("approved", False),
+                "discarded": job.get("discarded", False),
+            }
+        except Exception as e:
+            notify(f"Couldn't keep the review of {key}", str(e))
+            return None
+
+    def _keep_review(self, key, past, workdir):
+        """Write it down with the code its comments are about, before its folder goes."""
+        owner, name, _ = copilot_review.split_key(key)
+        try:
+            past["code"] = past_reviews.code_rows(copilot_review.code_excerpts(
+                workdir, os.path.join(clones_dir(), owner, name), past["head"], past["result"]["comments"]))
+            past_reviews.save(past_reviews_dir(), past)
+        except Exception as e:
+            AppHelper.callAfter(notify, f"Couldn't keep the review of {key}", str(e))
+
+    def show_past_reviews(self, _):
+        if self.past_window is None:
+            self.past_window = past_reviews.PastReviewsWindow(self._open_past_review)
+        self.past_window.update(past_reviews.load_all(past_reviews_dir()))
+        self.past_window.show()
+
+    def _open_past_review(self, review):
+        """The review window, read-only, on what was kept of the review."""
+        window = self.past_review_windows.get(review["session"])
+        if window is None:
+            key, result = review["key"], review["result"]
+            owner, name, number = copilot_review.split_key(key)
+            pr = {"number": number, "title": review.get("title", ""), "author": review.get("author", "")}
+            explanations = review.get("explanations") or {}
+            unexplained = {"status": None, "text": "", "error": "", "meta": "", "stale": False, "verdict": None,
+                           "concern": None, "recheck": None}
+            window = self.past_review_windows[review["session"]] = ReviewWindow(
+                key, pr, result, result["comments"], 0, [], review["credits"], {
+                    "open": partial(webbrowser.open, f"https://github.com/{owner}/{name}/pull/{number}"),
+                    "explanation": lambda c: explanations.get(str(c["id"]), unexplained),
+                }, code=past_reviews.code_map(review.get("code") or []), colors=agent_colors(self.config),
+                past={"pushed": set(review.get("pushed") or ()), "summary_pushed": review.get("summary_pushed"),
+                      "line": f'{past_reviews.when_text(review)} · {past_reviews.outcome_text(review)}'})
+        window.show()
 
     def _open_review(self, key):
         """Show the comments a finished review is about to push, without the ones already on the PR."""
@@ -3158,7 +3291,7 @@ class PRReviewerApp(rumps.App):
                 AppHelper.callAfter(self._push_failed, key, str(e))
                 return
             AppHelper.callAfter(self._pushed, key, len(fresh), len(comments) - len(fresh), False, bool(summary_new),
-                                approve)
+                                approve, [c["id"] for c in fresh])
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3196,7 +3329,8 @@ class PRReviewerApp(rumps.App):
             "comments": job.get("comments", 0), "must_fix": job.get("must_fix", 0),
         })
 
-    def _pushed(self, key, posted, skipped, auto=False, summary=False, approved=False):
+    def _pushed(self, key, posted, skipped, auto=False, summary=False, approved=False, pushed=()):
+        """pushed: the ids of the comments that were posted."""
         self.auto_busy.discard(key)
         history.append(history_path(), {"event": "push", "key": key, "posted": posted, "skipped": skipped,
                                         "auto": auto, "summary": summary})
@@ -3211,6 +3345,9 @@ class PRReviewerApp(rumps.App):
             self._submitted(key, "APPROVED")
         elif posted or summary:
             self._submitted(key, "COMMENTED")
+        job = self.state["reviews"].get(key)
+        if job:  # for Past reviews
+            job.update(pushed=list(pushed), summary_pushed=summary, approved=approved or job.get("approved", False))
         self._drop_review(key)
         self._save_state()
         self.next_poll_at = 0  # the rest of what changed on GitHub
@@ -3314,13 +3451,16 @@ class PRReviewerApp(rumps.App):
         history.append(history_path(), {"event": "approve", "key": key, "auto": auto})
         notify(f"Approved {key}" + (" automatically" if auto else ""), self._tracked().get(key, {}).get("title", ""))
         self._submitted(key, "APPROVED")
+        job = self.state["reviews"].get(key)
+        if job:  # for Past reviews, also when the comments are pushed or discarded later
+            job["approved"] = True
         if unpushed:  # keep the window, to push or discard the comments
             window = self.windows.get(key)
             if window:
                 window.set_approving("approved")
         elif not keep_review:
             self._drop_review(key)
-            self._save_state()
+        self._save_state()
         self.next_poll_at = 0  # the rest of what changed on GitHub
         self._render()
 
@@ -3337,10 +3477,14 @@ class PRReviewerApp(rumps.App):
         self.stats_window.show()
 
     def _discard_review(self, key):
-        if rumps.alert(f"Discard the review of {key}?", "Its comments are deleted without being pushed.",
+        if rumps.alert(f"Discard the review of {key}?",
+                       "Its comments aren't pushed. You can still read them in Past reviews.",
                        ok="Discard", cancel="Cancel") != 1:
             return
         history.append(history_path(), {"event": "discard", "key": key})
+        job = self.state["reviews"].get(key)
+        if job:  # for Past reviews
+            job["discarded"] = True
         self._drop_review(key)
         self._save_state()
         self._render()
@@ -3415,7 +3559,7 @@ class PRReviewerApp(rumps.App):
         self._render()
 
     def _confirm_remove_custom(self, key):
-        if rumps.alert(f"Remove {key}?", "Its Copilot review is stopped or deleted too. Nothing is pushed.",
+        if rumps.alert(f"Remove {key}?", "Its Copilot review is stopped, or moves to Past reviews. Nothing is pushed.",
                        ok="Remove", cancel="Cancel") == 1:
             self._forget_custom(key)
             self._save_state()
