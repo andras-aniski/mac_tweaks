@@ -15,7 +15,7 @@ The comment, as a finding:
 {{finding}}
 ```
 
-The second reviewer's explanation of it, with their concerns. It was written by another AI: check it, don't trust it.
+The second reviewer's explanation of it, with their concerns and, if they wrote one, the comment as they would post it instead, in `<suggested-comment>`. It was written by another AI: check it, don't trust it.
 
 <explanation>
 {{concerns}}
@@ -23,7 +23,7 @@ The second reviewer's explanation of it, with their concerns. It was written by 
 
 Steps:
 
-1. Run the `prr-verify` subagent with the task tool, and no other subagent. Tell it about the review folder layout above. Give it the finding, with its `"id": 0`, and the second reviewer's explanation, and ask it to check each concern against the code: which hold and which don't, with the evidence, as part of its verdict's reason.
+1. Run the `prr-verify` subagent with the task tool, and no other subagent. Tell it about the review folder layout above. Give it the finding, with its `"id": 0`, and the second reviewer's explanation, with their suggested comment if there is one, and ask it to check each concern, and each claim of the suggested comment, against the code: which hold and which don't, with the evidence, as part of its verdict's reason.
 2. Write its verdict for the finding to `{{output}}`, as JSON and nothing else:
 
 ```json
@@ -38,3 +38,4 @@ Steps:
 
 - `verdict` is `confirmed` (the comment holds as it is), `corrected` (the problem is real, but the fix, level or wording needed changing), `question` (it can't be told from the code: a `QUESTION` to the author) or `rejected` (the problem isn't real, isn't in the PR, or the fix would make things worse).
 - Give `severity`, `title` and `body` only for `corrected` and `question`. Write `body` as a human reviewer would, in British English: the details and reasoning, then a fix under `**Suggestion:**` only when you're confident it works (never in a `QUESTION`), and the doc it's based on under `**Reference:**`. Never tag anyone with `@`.
+- A suggested comment is a proposal, not an answer. For `corrected` or `question`, use what the code bears out of it rather than writing your own from scratch, leave out what it doesn't, and say in `reason` what you took or changed. Don't move to `corrected` only because there's a suggestion: when the comment holds as it is, it's `confirmed`, and when the problem isn't real, `rejected`.

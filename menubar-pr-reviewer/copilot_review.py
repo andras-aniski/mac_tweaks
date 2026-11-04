@@ -47,7 +47,7 @@ SUBAGENTS = [name for name in AGENT_LABELS if name != "main"]
 VERIFIER = "prr-verify"  # runs after the others, and signs off their merged findings
 CHECKERS = [name for name in SUBAGENTS if name != VERIFIER]  # check the PR in parallel; the comments' sources
 VERDICTS = ["confirmed", "corrected", "question"]  # the verifier's, on the comments it signed off
-CORRECTED_BY_CLAUDE = "corrected_by_claude"  # in a comment's verification: its text is no longer what the verifier saw
+CORRECTED_BY_CLAUDE = "corrected_by_claude"  # in a verification from when I could put Claude's version in place of a comment
 # Copilot only reads and reports: the app posts the comments, after you've seen them. The PR's description and
 # comments are written by others, so it gets an allowlist rather than --allow-all-tools: read-only shell commands,
 # and writing its result file. Reading files inside the checkout and the --add-dir folders needs no permission.
@@ -525,18 +525,6 @@ def apply_recheck(result, cid, outcome):
     return "corrected"
 
 
-def apply_correction(result, cid, correction, note):
-    """Put the comment Claude's explanation wrote in place of the comment with id cid in a read_result() result.
-    note: why. Returns the comment; None when it's gone (pushed, or dropped meanwhile)."""
-    comment = next((c for c in result["comments"] if str(c["id"]) == str(cid)), None)
-    if comment is None:
-        return None
-    comment.update({k: correction[k] for k in ("severity", "title", "body")},
-                   verification={"verdict": CORRECTED_BY_CLAUDE, "note": note})
-    result["comments"].sort(key=lambda c: SEVERITIES.index(c["severity"]))
-    return comment
-
-
 def stop(pid):
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -561,7 +549,7 @@ def read_result(workdir):
     "rejected": [{"title", "source", "reason"}]}; raises if missing.
     id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
-    CORRECTED_BY_CLAUDE as the verdict once I replaced it with the version in Claude's explanation.
+    CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
     rejected: the findings the verifier turned down, with why."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")

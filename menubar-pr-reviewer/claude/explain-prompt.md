@@ -49,7 +49,7 @@ The comment's text.
 </corrected-comment>
 
 - `Level` is one of `MUST-FIX`, `SHOULD-FIX`, `QUESTION`, `CONSIDER` or `NITPICK`: the level the evidence you found supports. `MUST-FIX` is only for a verified bug, security problem, breaking change, unmet acceptance criterion or broken must-follow doc.
-- It replaces the comment, on the same line, so it must stand on its own: don't mention the earlier comment or this explanation.
+- Another reviewer may post it in place of the comment, on the same line, so it must stand on its own: don't mention the earlier comment or this explanation.
 - Claim only what you checked in the code, with file paths and lines. Write it as a human reviewer would, in British English: the details and reasoning, then a fix under `**Suggestion:**` only when you're confident it works (never in a `QUESTION`), and the doc it's based on under `**Reference:**`. Never tag anyone with `@`.
 
 Write none for any other verdict, or when you'd skip the comment.
