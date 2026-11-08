@@ -108,3 +108,72 @@ def test_an_edit_is_saved_and_counted(app, tmp_path):
     app._save_edits(key(1), "s", result)
     assert m.copilot_review.read_result(workdir)["comments"][0]["body"] == "Mine."
     assert app.state["reviews"][key(1)]["must_fix"] == 1
+
+
+def found_nothing(app, number, head="reviewed"):
+    app.state["reviews"][key(number)] = {"status": "done", "session": "s", "started": 0, "comments": 0,
+                                         "head": head, "credits": {"total": 1.0, "agents": []}}
+
+
+def press_review(app, k):
+    then = app.review(k)
+    if then:
+        then()
+
+
+def test_a_review_that_found_nothing_has_approve_on_its_row(app):
+    load(app, make_pr(1), make_pr(2, **ADDRESSED))
+    found_nothing(app, 1)
+    found_nothing(app, 2)
+    app._render_menu(*app._groups())
+    titles = {k: [b.title() for b in row.buttons] for k, row in app.rows.items()}
+    # a back row approves with its own button
+    assert titles == {key(1): ["Approve", "Ignore"], key(2): ["No comments", "Approve"]}
+
+
+def test_its_approve_approves_the_reviewed_commit(app, github, alerts, notes, monkeypatch):
+    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "reviewed")
+    load(app, make_pr(1))
+    found_nothing(app, 1)
+    press_review(app, key(1))
+    assert alerts == [f"Approve {key(1)}?"]
+    assert github["approve"] == [(key(1), "reviewed")]
+    assert notes == [f"Approved {key(1)}"]
+    assert key(1) not in app.state["reviews"] and app.approving == set()
+
+
+def test_its_approve_asks_about_new_commits(app, github, alerts, monkeypatch):
+    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "newer")
+    load(app, make_pr(1))
+    found_nothing(app, 1)
+    press_review(app, key(1))
+    assert alerts == [f"Approve {key(1)}?", f"{key(1)} has new commits since this review"]
+    assert github["approve"] == [(key(1), None)]
+
+
+def test_its_approve_says_why_it_failed(app, github, alerts, monkeypatch):
+    monkeypatch.setattr(m.copilot_review, "head_sha", lambda k, token: "reviewed")
+    github["error"] = RuntimeError("Can not approve your own pull request")
+    load(app, make_pr(1))
+    found_nothing(app, 1)
+    press_review(app, key(1))
+    assert alerts == [f"Approve {key(1)}?", f"Couldn't approve {key(1)}"]
+    assert key(1) in app.state["reviews"] and app.approving == set()
+
+
+def test_its_approve_shows_progress_and_isnt_pressed_twice(app, alerts):
+    load(app, make_pr(1))
+    found_nothing(app, 1)
+    app.approving.add(key(1))
+    app._render_menu(*app._groups())
+    assert app.rows[key(1)].buttons[0].title() == "Approving…"
+    assert app.review(key(1)) is None and alerts == []
+
+
+def test_a_click_on_a_row_with_a_finished_review_opens_its_comments(app, monkeypatch):
+    opened = []
+    monkeypatch.setattr(app, "_open_review", opened.append)
+    load(app, make_pr(1))
+    found_nothing(app, 1)
+    app._open_pr(key(1))
+    assert opened == [key(1)]

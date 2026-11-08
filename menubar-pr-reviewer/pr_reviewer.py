@@ -2586,7 +2586,9 @@ class PRReviewerApp(rumps.App):
         title = f'#{pr["number"]} {pr["title"]}'
         who = f'{key.split("#")[0]} · {pr["author"]}'
         job = self.state["reviews"].get(key)
-        row.set_button(0, *self._review_button(job, self._budget_used_up()))
+        # a back row has its own Approve, for the latest commit
+        row.set_button(0, *self._review_button(job, self._budget_used_up(), None if back_to_review(pr) else
+                                               key in self.approving))
         if not reviewed and not back_to_review(pr):
             if job:  # its status says more than when the PR got ready
                 status = self._review_detail(job, pr, now)
@@ -2616,15 +2618,20 @@ class PRReviewerApp(rumps.App):
         return budget is not None and self.month_spent >= budget
 
     @staticmethod
-    def _review_button(job, over_budget=False):
-        """(title, bezel color) of a row's Review button."""
+    def _review_button(job, over_budget=False, approving=None):
+        """(title, bezel color) of a row's Review button. approving: whether the PR is being approved, or None
+        when the row approves it with a button of its own: then a review that found nothing reads No comments."""
         if not job and over_budget:
             return "Over budget", RED
         status = (job or {}).get("status")
         if status in ("preparing", "running"):
             return "Reviewing…", ORANGE
         if status == "done":
-            return ("Ready to comment", GREEN) if job["comments"] else ("No comments", BLUE)
+            if job["comments"]:
+                return "Ready to comment", GREEN
+            if approving is None:
+                return "No comments", BLUE
+            return ("Approving…", ORANGE) if approving else ("Approve", BLUE)
         if status == "failed":
             return "Review failed", RED
         return "Review", None
@@ -2697,7 +2704,11 @@ class PRReviewerApp(rumps.App):
         webbrowser.open(url)
 
     def _open_pr(self, key, _=None):
-        """A click on a PR in the menu: its last past review, or the PR on GitHub when it has none."""
+        """A click on a PR in the menu: its finished review's comments, else its last past review, or the PR on
+        GitHub when it has neither."""
+        if self.state["reviews"].get(key, {}).get("status") == "done":
+            self._open_review(key)
+            return
         reviews = past_reviews.load_all(past_reviews_dir(), key)
         if reviews:
             self._open_past_review(reviews[0])
@@ -2714,7 +2725,13 @@ class PRReviewerApp(rumps.App):
     def review(self, key):
         """The Review button. Starting a review keeps the menu open; for a review there is already, this returns
         the dialog or window to show once the menu has closed."""
-        if key in self.state["reviews"]:
+        job = self.state["reviews"].get(key)
+        pr = self._tracked().get(key)
+        if job and job["status"] == "done" and not job["comments"] and pr and not back_to_review(pr):
+            if key not in self.approving:  # it reads Approve: see _review_button
+                return partial(self._approve_found_nothing, key)
+            return None
+        if job:
             return partial(self._review_dialog, key)
         if self._over_budget():
             return self._budget_alert
@@ -3546,9 +3563,10 @@ class PRReviewerApp(rumps.App):
         The comments stay, to push or discard."""
         window = self.windows.get(key)
         job = self.state["reviews"].get(key)
-        if not window or not job:
+        if not job:
             return
-        unpushed = len(window.comments)  # as they are now: a re-check may have dropped some since it opened
+        # as they are now: a re-check may have dropped some since the window opened
+        unpushed = len(window.comments) if window else job["comments"]
         comments = "1 comment from this review isn't" if unpushed == 1 else f"{unpushed} comments from this review aren't"
         if unpushed and not latest and rumps.alert(
             f"Approve {key}?",
@@ -3556,7 +3574,10 @@ class PRReviewerApp(rumps.App):
             ok="Approve", cancel="Cancel",
         ) != 1:
             return
-        window.set_approving("approving")
+        if window:
+            window.set_approving("approving")
+        self.approving.add(key)
+        self._render()
 
         def worker():
             try:
@@ -3582,6 +3603,8 @@ class PRReviewerApp(rumps.App):
         window = self.windows.get(key)
         if window:
             window.set_approving(None)
+        self.approving.discard(key)
+        self._render()
         if rumps.alert(
             f"{key} has new commits since this review",
             f"Copilot reviewed {reviewed[:7]}; the PR is now at {head[:7]}. Approve the latest commit anyway? "
@@ -3594,7 +3617,20 @@ class PRReviewerApp(rumps.App):
         window = self.windows.get(key)
         if window:
             window.set_approving(None)
+        self.approving.discard(key)
+        self._render()
         rumps.alert(f"Couldn't approve {key}", error)
+
+    def _approve_found_nothing(self, key):
+        """The row's Approve button, for a review that found nothing: approve the commit Copilot reviewed."""
+        job = self.state["reviews"].get(key)
+        if not job or rumps.alert(
+            f"Approve {key}?",
+            f"Copilot found nothing to comment on in {job.get('head', '')[:7] or 'it'}. This approves that commit.",
+            ok="Approve", cancel="Cancel",
+        ) != 1:
+            return
+        self._approve(key)
 
     def approve(self, key):
         """The Approve button of a PR back from Reviewed: returns the dialog to show once the menu has closed."""
