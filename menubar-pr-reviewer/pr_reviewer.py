@@ -106,8 +106,8 @@ from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject, NSRunLoop,
 from PyObjCTools import AppHelper
 
 DEFAULT_POLL_MINUTES = 15
-AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "push": False, "approve": False, "explain": False,
-                       "recheck": False}
+AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "explain": False, "recheck": False, "push": False,
+                       "approve": False}
 # what reviews and explanations run with
 REVIEW_DEFAULTS = {"copilot_effort": "medium", "copilot_context": "long_context",
                    "claude_model": "default", "claude_effort": "medium", "claude_context": "auto"}
@@ -2028,6 +2028,8 @@ def load_config():
         automation["wait_minutes"] = AUTOMATION_DEFAULTS["wait_minutes"]
     for name in ("review", "push", "approve", "explain", "recheck"):
         automation[name] = automation[name] is True
+    # an automatic push needs the comments settled first: explained, and re-checked where Claude disagrees
+    automation["push"] = automation["push"] and automation["explain"] and automation["recheck"]
     config["automation"] = automation
     model = config.get("copilot_model")
     if not (isinstance(model, str) and model.strip()):
@@ -2880,7 +2882,9 @@ class PRReviewerApp(rumps.App):
         return max(0.0, due - now, self.started_at + STARTUP_GRACE - now)
 
     def _automate(self):
-        """Start a due automatic review, and push or approve finished ones, as the Automation settings say."""
+        """Start a due automatic review, and push or approve finished ones, as the Automation settings say: push an
+        automatic review once Claude agrees with each of its comments, approve one that has none left, e.g. because
+        Copilot dropped them all."""
         automation = self.config["automation"]
         jobs = self.state["reviews"]
         to_review = self._groups()[0]
@@ -2903,7 +2907,7 @@ class PRReviewerApp(rumps.App):
             if new_commits(pr, job):
                 continue  # new commits since the review started: leave it to me
             if job["comments"] and automation["push"] and job.get("auto"):
-                if not self._at_work(job):  # Claude and Copilot settle the comments first
+                if self._settled(key, job):
                     self._auto_act(key, "push")
             elif not job["comments"] and automation["approve"] and key in to_review and not self._mine(pr):
                 self._auto_act(key, "approve")
@@ -2920,15 +2924,9 @@ class PRReviewerApp(rumps.App):
         job = self.state["reviews"].get(key)
         if not job or job["status"] != "done" or key in self.auto_busy:
             return
-        window = self.windows.get(key)
-        try:  # the open window leaves out the comments already on the PR
-            comments = window.comments if window else copilot_review.read_result(review_dir(key))["comments"]
-        except Exception:
-            return  # opening the review says what's wrong
         started = False
-        for c in list(comments):
-            step = flow.auto_step(flow.state(self.explanation(key, job["session"], c), edited=bool(c.get("edited"))),
-                                  automation["explain"], automation["recheck"])
+        for c, st in self._comment_states(key, job) or []:
+            step = flow.auto_step(st, automation["explain"], automation["recheck"])
             if step == "explain":
                 self.explain(key, job["session"], c)
                 started = True
@@ -2936,6 +2934,23 @@ class PRReviewerApp(rumps.App):
                 started = True
         if started:
             self._explanation_changed(key)
+
+    def _comment_states(self, key, job):
+        """[(comment, flow.state)] of a finished review's comments, or None when its result can't be read."""
+        window = self.windows.get(key)
+        try:  # the open window leaves out the comments already on the PR
+            comments = window.comments if window else copilot_review.read_result(review_dir(key))["comments"]
+        except Exception:
+            return None  # opening the review says what's wrong
+        return [(c, flow.state(self.explanation(key, job["session"], c), edited=bool(c.get("edited"))))
+                for c in list(comments)]
+
+    def _settled(self, key, job):
+        """True when Claude agrees with each of the review's comments as they are now. Not while one is being
+        explained or re-checked, nor when one is left to me: a failure, no verdict, or the rounds used up. Also when
+        the result can't be read: the push finds that out and says so."""
+        states = self._comment_states(key, job)
+        return states is None or all(st["kind"] == flow.DONE for _, st in states)
 
     def _auto_act(self, key, action):
         """Push a finished automatic review's comments, or approve a PR whose review found nothing."""
@@ -3971,13 +3986,18 @@ class PRReviewerApp(rumps.App):
         automation = self.config["automation"]
         if on == automation[name]:
             return
+        if name == "push" and on and not (automation["explain"] and automation["recheck"]):
+            return  # the comments are pushed once explained and re-checked: Settings keeps the box off until then
         if name == "approve" and on and rumps.alert(
             "Approve automatically?",
-            "Every finished review in To review that found nothing to comment on will be approved without asking.",
+            "Every finished review in To review that found nothing to comment on, or whose comments Copilot all "
+            "dropped, will be approved without asking.",
             ok="Turn on", cancel="Cancel",
         ) != 1:
             return
         automation[name] = on
+        if name in ("explain", "recheck") and not on:
+            automation["push"] = False
         if name == "review" and on:
             automation["since"] = time.time()  # not the backlog: only PRs still waiting, or active from now on
         self._save_config()

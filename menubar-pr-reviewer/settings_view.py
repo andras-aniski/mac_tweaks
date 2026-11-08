@@ -73,15 +73,17 @@ CLAUDE_OPTIONS = (  # the same, under Explanations
     ("claude_context", "Context window", [("auto", "1M (full)"), ("500k", "500K"), ("200k", "200K")]),
 )
 
-AUTOMATION = (
+AUTOMATION = (  # in the order a review goes through them
     ("review", "Review automatically", "PRs in To review, once the wait is over"),
-    ("push", "Push comments automatically", "The comments of automatic reviews, once they're done"),
-    ("approve", "Approve when there are no comments", "Finished reviews in To review that found nothing"),
     ("explain", "Explain comments automatically",
      "Finished reviews' comments without a current explanation, also after a re-check or an edit"),
     ("recheck", "Re-check with Copilot automatically",
      f"When Claude disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, on AI credits. With both on: until "
      "they agree"),
+    ("push", "Push comments automatically",
+     "An automatic review's comments, once Claude agrees with every one. Needs Explain and Re-check on"),
+    ("approve", "Approve when there are no comments",
+     "Finished reviews in To review that found nothing, or whose comments Copilot all dropped"),
 )
 
 
@@ -493,6 +495,7 @@ class SettingsWindow:
                 "window.", None)]))
         for name, (box, _) in self.checks.items():
             box.setState_(int(automation[name]))
+        self.checks["push"][0].setEnabled_(automation["explain"] and automation["recheck"])
         self._fill_accounts()
         self.repo_error_label.setStringValue_(self.repo_error or "")
         self._layout()

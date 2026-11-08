@@ -128,6 +128,7 @@ def github(monkeypatch, app):
                         calls["push"].append((k, len(comments), summary)))
     monkeypatch.setattr(cr, "approve", lambda k, head, token: calls["approve"].append((k, head)))
     monkeypatch.setattr(cr, "head_sha", lambda k, token: calls["head"])
+    monkeypatch.setattr(app, "_settled", lambda k, job: True)  # Claude agrees with the comments: test_auto_settle
     return calls
 
 

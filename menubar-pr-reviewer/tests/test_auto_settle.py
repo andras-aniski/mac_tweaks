@@ -239,18 +239,70 @@ def test_no_recheck_over_budget(app, review, monkeypatch):
     assert ("recheck", "0") not in review
 
 
-def test_an_automatic_push_waits_until_they_settle(app, review, monkeypatch):
-    acted = []
-    monkeypatch.setattr(app, "_auto_act", lambda k, action: acted.append(action))
+@pytest.fixture
+def acted(app, monkeypatch):
+    """The automatic pushes and approvals of acme/web#1, an automatic review, instead of making them."""
+    calls = []
+    monkeypatch.setattr(app, "_auto_act", lambda k, action: calls.append(action))
     app.state["reviews"][key(1)]["auto"] = True
-    app.config["automation"].update(push=True, since=NOW - 48 * HOUR)
-    turn_on(app, explain=True)
+    app.config["automation"]["since"] = NOW - 48 * HOUR
+    return calls
+
+
+def test_an_automatic_push_waits_until_they_agree(app, review, acted):
+    turn_on(app, explain=True, recheck=True, push=True)
     app._automate()
     assert acted == []
-    explained(app, "correct")
     explained(app, "correct", "1")
+    explained(app, "incorrect")
+    app._automate()
+    assert acted == []  # Copilot re-checks it
+    rechecked(app, {"verdict": "corrected", "reason": "Only the guard is untested.", "severity": "nit",
+                    "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
+    app._automate()
+    assert acted == []  # Claude explains the new text
+    explained(app, "correct")
     app._automate()
     assert acted == ["push"]
+
+
+def test_a_comment_left_to_me_isnt_pushed(app, review, acted):
+    turn_on(app, explain=True, recheck=True, push=True)
+    explained(app, "correct", "1")
+    explained(app, "unsure")  # no verdict: Explain again is mine
+    app._automate()
+    assert acted == []
+
+
+def test_comments_all_dropped_get_approved(app, review, acted):
+    turn_on(app, explain=True, recheck=True, push=True)
+    app.config["automation"]["approve"] = True
+    for cid in ("0", "1"):
+        explained(app, "incorrect", cid)
+        rechecked(app, {"verdict": "rejected", "reason": "Not in this code."}, cid)
+    app._automate()
+    assert acted == ["approve"]
+
+
+def test_push_needs_explain_and_recheck(app):
+    automation = app.config["automation"]
+    app.set_automation("push", True)
+    turn_on(app, explain=True)
+    app.set_automation("push", True)
+    assert not automation["push"]
+    turn_on(app, recheck=True, push=True)
+    assert automation["push"]
+    turn_on(app, recheck=False)  # off with it
+    assert not automation["push"]
+    turn_on(app, recheck=True)
+    assert not automation["push"]
+
+
+def test_a_saved_push_without_both_is_off(app):
+    config = m.load_config()
+    config["automation"].update(push=True, explain=True)
+    m.save_config(config)
+    assert not m.load_config()["automation"]["push"]
 
 
 def test_the_settings_are_kept(app):
