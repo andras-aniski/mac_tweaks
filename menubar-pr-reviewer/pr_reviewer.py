@@ -22,6 +22,7 @@ import rumps
 import banner
 import claude_explain
 import copilot_review
+import flow
 import history
 import past_reviews
 import settings_view
@@ -128,6 +129,7 @@ RED = (1.00, 0.27, 0.23)
 GRAY = (0.56, 0.56, 0.58)
 BLUE = (0.25, 0.55, 1.00)
 AMBER = (0.98, 0.70, 0.10)
+COPILOT_PURPLE = (0.60, 0.45, 0.90)  # Copilot's word in the explanation pane
 
 AGENT_COLORS = {  # the checks' colours by default, in the review window; each can be changed in Settings
     "prr-acceptance": "#30B0C7",  # teal
@@ -829,16 +831,9 @@ class ReviewWindow:
             y += view.frame().size.height
 
         def row_links(index):
-            """Explain and Edit, at the end of the row's first line; returns the room they take."""
+            """Edit, at the end of the row's first line; returns the room it takes."""
             links = []
-            if index is not None and explains:
-                c = self.comments[index]
-                status = self.actions["explanation"](c)["status"]
-                title = {"preparing": "Explaining…", "running": "Explaining…", "done": "Explanation"}.get(status,
-                                                                                                         "Explain")
-                if not self.past or status == "done":  # a past review can't start one
-                    links.append((title, partial(AppHelper.callAfter, self.show_explanation, c)))
-            if editable:
+            if editable and (index is None or self._can_edit(self.comments[index])):
                 links.append(("Edit", partial(AppHelper.callAfter, self._edit, index)))
             right = width - pad
             for title, callback in reversed(links):  # right to left: Edit at the end
@@ -971,17 +966,31 @@ class ReviewWindow:
             right = row_links(i)
             text = self._add_where(self._heading(c), c, extra)
             if explains:
+                # where it is in the loop that settles it, with the next step at the right when it's mine
+                block(text, indent, right, on_click=select(c))
                 info = self.actions["explanation"](c)
-                self._add_mark(text, info)
+                st = self._state(c, info)
+                taken = 0
+                if st["action"]:
+                    link = self._link("→ " + st["title"], partial(AppHelper.callAfter, self._step, c),
+                                      self.row_targets, small=True)
+                    taken = link.frame().size.width + 14
+                    link.setFrameOrigin_(NSMakePoint(width - pad - link.frame().size.width, y))
+                    doc.addSubview_(link)
+                y += 2
+                block(self._trail(c, info, st), indent, taken, on_click=select(c))
+                text = RichText()
                 concern = self._concern(info)
-                if concern:  # the reason, right under its mark
-                    text.add("\nConcern: ", NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold),
+                if concern:  # the reason, right under the trail
+                    text.add("Concern: ", NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold),
                              color(concern[1]))
-                    text.markdown(concern[0], color(concern[1]), small=True)
-            text.add("\n")
+                    text.markdown(concern[0], color(concern[1]), small=True).add("\n")
+            else:
+                text.add("\n")
             if code:
                 text.excerpt(code, c["line"])
-            block(self._verification_note(text.markdown(c["body"]), c), indent, right, on_click=select(c))
+            block(self._verification_note(text.markdown(c["body"]), c), indent, 0 if explains else right,
+                  on_click=select(c))
             row_done(c, top)
 
         rejected = self.result.get("rejected") or []
@@ -1092,7 +1101,9 @@ class ReviewWindow:
                 self.picked[i] = True
                 self.unticked.discard(c["id"])
             (self.doubted.add if doubtful else self.doubted.discard)(c["id"])
-        self._rebuild()  # the links' titles, the marks and the ticks
+        if hasattr(self, "sub"):
+            self.sub.setStringValue_(self._subtitle())  # the tally of where the comments are
+        self._rebuild()  # the trails, their links and the ticks
         if self.pane is not None:
             self._fill_pane(scroll=False)
 
@@ -1100,10 +1111,13 @@ class ReviewWindow:
         """Every second: how long the explanation, or the re-check, has been running."""
         if self.explaining is not None:
             info = self.actions["explanation"](self.explaining)
-            if info["status"] in ("preparing", "running"):
-                self.pane["meta"].setStringValue_(info["meta"])
-            if (info["recheck"] or {}).get("status") in ("preparing", "running"):
-                self._fill_pane(scroll=False)
+            if (info["status"] in ("preparing", "running")
+                    or (info["recheck"] or {}).get("status") in ("preparing", "running")):
+                if self.pane["text"].selectedRange().length:  # redrawing would clear what I'm selecting
+                    if info["status"] in ("preparing", "running"):
+                        self.pane["meta"].setStringValue_(info["meta"])  # the time goes on there
+                else:
+                    self._fill_pane(scroll=False)
 
     def _build_pane(self):
         """The explanation pane, at the right of the comments."""
@@ -1138,23 +1152,21 @@ class ReviewWindow:
         again.setFrameOrigin_(NSMakePoint(0, 14))
         again.setAutoresizingMask_(NSViewMaxYMargin)
         target = ButtonTarget.alloc().init()
-        target.callback = self._recheck
+        target.callback = self._step
         self.targets.append(target)
-        recheck = NSButton.buttonWithTitle_target_action_("Re-check with Copilot", target, "fire:")
-        recheck.setBezelStyle_(NSBezelStyleRounded)
-        recheck.sizeToFit()
-        recheck.setFrameOrigin_(NSMakePoint(pw - 20 - recheck.frame().size.width, 14))
-        recheck.setAutoresizingMask_(NSViewMaxYMargin)
+        step = NSButton.buttonWithTitle_target_action_("Re-check with Copilot", target, "fire:")  # the next step
+        step.setBezelStyle_(NSBezelStyleRounded)
+        step.setAutoresizingMask_(NSViewMaxYMargin)
         target = ButtonTarget.alloc().init()
         target.callback = self._explain_all
         self.targets.append(target)
         explain_all = NSButton.buttonWithTitle_target_action_("Explain all", target, "fire:")
         explain_all.setBezelStyle_(NSBezelStyleRounded)
         explain_all.setAutoresizingMask_(NSViewMinYMargin)
-        for v in (title, meta, scroll, again, recheck, explain_all):
+        for v in (title, meta, scroll, again, step, explain_all):
             view.addSubview_(v)
         self.window.contentView().addSubview_(view)
-        self.pane = {"view": view, "meta": meta, "text": text, "again": again, "recheck": recheck,
+        self.pane = {"view": view, "meta": meta, "text": text, "again": again, "next": step,
                      "explain_all": explain_all}
         self.recheck_error = None  # why the last Re-check click didn't start one
 
@@ -1185,21 +1197,35 @@ class ReviewWindow:
         size, h = button.frame().size, self.pane["view"].frame().size.height
         button.setFrameOrigin_(NSMakePoint(self.PANE_W - 20 - size.width, h - 38 + (20 - size.height) / 2))
 
-    @staticmethod
-    def _mark(info):
-        """(label, rgb) of the coloured mark Claude's explanation and Copilot's re-check give a comment, or None."""
-        recheck = info["recheck"] or {}
-        if recheck.get("status") in ("preparing", "running"):
-            return "re-checking with Copilot…", BLUE
-        if info["status"] != "done" or info["stale"]:
-            return None
-        if not info["verdict"]:  # e.g. one explained before verdicts: not a pass
-            return "explanation without a verdict" + ("" if info.get("past") else ": explain again"), GRAY
-        label, rgb = {"correct": ("explanation agrees", GREEN), "partly": ("explanation: partly correct", AMBER),
-                      "incorrect": ("explanation: incorrect", RED)}[info["verdict"]]
-        if recheck.get("outcome") == "kept":
-            label += " · Copilot re-checked and kept it"
-        return label, rgb
+    TONES = {"green": GREEN, "amber": AMBER, "red": RED, "gray": GRAY, "plain": None}
+
+    def _state(self, c, info):
+        """Where the comment is in the loop that settles it, see flow.state."""
+        return flow.state(info, gone=not any(c is d for d in self.comments), past=bool(self.past),
+                          edited=bool(c.get("edited")))
+
+    def _trail(self, c, info, st, detail=""):
+        """The loop so far, as a line: "Copilot › Claude: partly correct › Copilot kept it › your turn". Each step in
+        the colour of what it found, the one at work in blue, with detail (how long, and its AI credits)."""
+        text = RichText()
+        semi, small = NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), text.small
+        secondary = NSColor.secondaryLabelColor()
+
+        def part(label, rgb=None, plain=False, first=False):
+            if not first:
+                text.add(" › ", small, secondary)
+            nb = label.replace(" ", "\u00a0").replace("-", "\u2011")  # a step wraps as a whole
+            text.add(nb, semi if rgb else small, color(rgb) if rgb else NSColor.labelColor() if plain else secondary)
+
+        for i, (label, tone) in enumerate(flow.trail(info, edited=bool(c.get("edited")))):
+            part(label, self.TONES[tone], plain=tone == "plain", first=i == 0)
+        if st["kind"] == flow.BUSY:
+            part("⟳ " + st["text"] + (f" {detail}" if detail else ""), BLUE)
+        elif st["kind"] == flow.YOU:
+            part("your turn" + (f': {st["text"]}' if st["text"] else ""), ORANGE)
+        elif st["kind"] == flow.DONE and st["text"] not in ("gone", "dropped"):
+            part("✓ " + st["text"], GREEN)
+        return text
 
     @staticmethod
     def _concern(info):
@@ -1215,113 +1241,140 @@ class ReviewWindow:
         questioned = info["status"] == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
         return info.get("correction") if questioned else None  # .get: a past review may be from before them
 
-    @classmethod
-    def _add_mark(cls, text, info):
-        mark = cls._mark(info)
-        if mark:
-            text.add("  ·  ", RichText().small, NSColor.secondaryLabelColor())
-            text.add("● " + mark[0].replace(" ", " ").replace(" · ", " · ")  # wraps as one
-                     .replace("-", "‑"),
-                     NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), color(mark[1]))
-        return text
-
     def _fill_pane(self, scroll=True):
         c = self.explaining
         secondary = NSColor.secondaryLabelColor()
+        small = RichText().small
         self._layout_explain_all()
         if c is None:
             text = RichText().add("Click a comment to read its explanation, if it has one." if self.past else
                                   "Click a comment to have Claude explain it: what's wrong, why it matters, how the "
-                                  "fix works, and why it was suggested.", None, secondary)
+                                  "fix works, and why it was suggested. If Claude disagrees, Copilot re-checks it, "
+                                  "until both agree.", None, secondary)
             self.pane["text"].textStorage().setAttributedString_(text.text)
             self.pane["meta"].setStringValue_("")
             self.pane["again"].setHidden_(True)
-            self.pane["recheck"].setHidden_(True)
+            self.pane["next"].setHidden_(True)
             return
         info = self.actions["explanation"](c)
-        self.pane["again"].setHidden_(False)
-        text = self._add_where(self._heading(c), c)
-        self._add_mark(text, info).add("\n\n")
+        st = self._state(c, info)
+        recheck = info["recheck"] or {}
         status = info["status"]
+        busy_detail = recheck.get("meta", "") if recheck.get("status") in ("preparing", "running") else ""
+        text = self._add_where(self._heading(c), c).add("\n")
+        text.text.appendAttributedString_(self._trail(c, info, st, busy_detail).text)
+        text.add("\n\n")
+        # what's going on now, and what to do: on top, so it's the first thing read
+        if st["kind"] == flow.BUSY:
+            claude = st["text"].startswith("Claude")
+            took = info["meta"].rsplit(" · ", 1)[-1] if claude else busy_detail  # how long, and its credits
+            text.callout(f'⟳ {st["text"].rstrip("…")} ({took}): ', st["why"], BLUE).add("\n")
+        elif st["kind"] == flow.YOU:
+            text.callout("Your turn: ", st["why"], ORANGE).add("\n")
+        elif st["kind"] == flow.DONE:
+            text.callout("✓ Done: " if st["text"] not in ("gone", "dropped") else "Done: ", st["why"],
+                         GREEN if st["text"] not in ("gone", "dropped") else GRAY).add("\n")
+        if self.recheck_error:
+            text.add(self.recheck_error + "\n\n", small, NSColor.systemRedColor())
+        done = flow.steps(info)
+        copilot_last = recheck.get("status") == "done" and done and done[-1]["who"] == "copilot"
+        if recheck.get("status") == "failed" and st["action"] == "recheck" and st["text"]:
+            text.callout("Copilot's re-check failed: ", recheck["error"] or "no reason given", RED).add("\n")
+        elif copilot_last:  # its answer is the latest word: on top, above the explanation it answered
+            label = flow.label(done[-1])[0]
+            text.callout(f"{label}: ", (recheck["reason"] or "no reason given") + f' ({recheck["meta"]})',
+                         COPILOT_PURPLE).add("\n")
         if status in ("preparing", "running"):
-            text.add("Claude is reading the PR and the code around this comment. It takes a minute or two; you can "
-                     "look at other comments or close the window meanwhile.", None, secondary)
+            pass  # the box above says so
         elif status == "failed":
             text.add("Couldn't explain it. ", RichText().bold, NSColor.systemRedColor()).add(info["error"] or "")
         elif self.past and status is None:
             text.add("This comment wasn't explained before the review ended.", None, secondary)
         elif status == "done":
+            if info["stale"]:
+                corrected = done and done[-1]["who"] == "copilot" and done[-1].get("outcome") == "corrected"
+                text.add(("Copilot corrected the comment after this explanation." if corrected
+                          else "The comment was edited after this explanation.")
+                         + ("" if self.past else " Click Explain again for one of the new text.") + "\n\n",
+                         small, NSColor.systemOrangeColor())
+            elif not info["verdict"] and not self.past:
+                text.add("This explanation doesn't end with a verdict (it may be from before they were added). "
+                         "Click Explain again for one.\n\n", small, NSColor.systemOrangeColor())
+            if copilot_last and not info["stale"]:
+                text.add("Claude's explanation, which Copilot answered:\n\n", small, secondary)
             concern = self._concern(info)
-            if concern:  # the reason first, in the colour of its mark
+            if concern:  # the reason first, in the colour of its verdict
                 text.callout("Concern: ", concern[0], concern[1]).add("\n")
             correction = self._correction(info)
             if correction:  # what it would post instead, right under why
                 text.callout("Claude's version: ", f'**[{correction["severity"]}] {correction["title"]}**\n\n'
                              + correction["body"], BLUE)
-                if not self.past:
+                if st["action"] == "recheck":
                     text.add("Re-check with Copilot gives Copilot this version too, to check and use what holds "
-                             "up.\n", RichText().small, secondary)
+                             "up.\n", small, secondary)
                 text.add("\n")
-            if info["stale"]:
-                text.add("The comment was edited after this explanation."
-                         + ("" if self.past else " Click Explain again for one of the new text.") + "\n\n",
-                         RichText().small, NSColor.systemOrangeColor())
-            elif not info["verdict"] and not self.past:
-                text.add("This explanation doesn't end with a verdict (it may be from before they were added), so "
-                         "the comment has no colour mark. Click Explain again for one.\n\n", RichText().small,
-                         NSColor.systemOrangeColor())
             text.markdown(info["text"])
-        recheck = info["recheck"]
-        questioned = status == "done" and not info["stale"] and info["verdict"] in ("partly", "incorrect")
-        self._recheck_section(text, recheck, questioned and not self.past)
+        if recheck.get("status") == "done" and not copilot_last:  # an earlier round
+            text.add("\n\nEarlier, " + flow.label({"who": "copilot", "outcome": recheck["outcome"]})[0] + ": ",
+                     NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), secondary)
+            text.add(recheck["reason"] + f' ({recheck["meta"]})', small, secondary)
+        if st["action"] == "recheck" and not self.past:
+            text.add("\n\nRe-check with Copilot has Copilot's Verification agent check Claude's concerns, and its "
+                     "version if it wrote one, against the code, then keep, correct or drop the comment. It uses AI "
+                     "credits.", small, secondary)
         self.pane["text"].textStorage().setAttributedString_(text.text)
         if scroll:
             self.pane["text"].scrollPoint_(NSMakePoint(0, 0))
         self.pane["meta"].setStringValue_(info["meta"])
-        again = self.pane["again"]
-        again.setTitle_("Stop" if status in ("preparing", "running") else "Explain again")
+        # Explain again, or Stop while Claude works, at the left; the next step at the right, when it's mine
+        again, step = self.pane["again"], self.pane["next"]
+        claude_busy = status in ("preparing", "running")
+        again.setTitle_("Stop" if claude_busy else "Explain again")
         again.setEnabled_(status != "preparing")  # nothing to stop until Claude started
         again.sizeToFit()
-        busy = bool(recheck) and recheck["status"] in ("preparing", "running")
         gone = not any(c is d for d in self.comments)  # e.g. a re-check dropped it: nothing left to act on
-        if self.past or gone and status not in ("preparing", "running"):
-            again.setHidden_(True)
-        self.pane["recheck"].setHidden_(bool(self.past) or gone or not (questioned or busy))
-        self.pane["recheck"].setEnabled_(not busy)
+        copilot_busy = recheck.get("status") in ("preparing", "running")
+        # no Explain again while Copilot re-checks: its verdict may change the comment
+        again.setHidden_(bool(self.past) or (gone and not claude_busy) or status is None or copilot_busy
+                         or (st["action"] == "explain" and not claude_busy))
+        # the next step when it's mine; while Claude or Copilot is at work, who it is, greyed out
+        step.setHidden_(not (st["action"] or st["kind"] == flow.BUSY))
+        step.setEnabled_(bool(st["action"]))
+        if st["action"] or st["kind"] == flow.BUSY:
+            step.setTitle_(st["title"] or st["text"])
+            step.sizeToFit()
+            step.setFrameOrigin_(NSMakePoint(self.PANE_W - 20 - step.frame().size.width, 14))
 
-    def _recheck_section(self, text, recheck, questioned):
-        """Under the explanation: what Copilot's re-check of the comment did, or that one can be asked for."""
-        secondary = NSColor.secondaryLabelColor()
-        small, bold = RichText().small, NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold)
-        if not (recheck or questioned):
-            return
-        text.add("\n\nCopilot re-check\n", RichText().bold)
-        if self.recheck_error:
-            text.add(self.recheck_error + "\n", small, NSColor.systemRedColor())
-        status = (recheck or {}).get("status")
-        if status in ("preparing", "running"):
-            text.add(f'Copilot\'s Verification agent is checking Claude\'s concerns against the code '
-                     f'({recheck["meta"]}).', small, secondary)
-        elif status == "failed":
-            text.add("It failed: ", bold, NSColor.systemRedColor()).add(recheck["error"], small, secondary)
-        elif status == "done":
-            said = {"kept": "Copilot kept the comment: ", "corrected": "Copilot corrected the comment: ",
-                    "dropped": "Copilot dropped the comment, so it won't be pushed: ",
-                    "gone": "The comment was pushed or discarded before the re-check ended. "}[recheck["outcome"]]
-            text.add(said, bold, secondary).add(recheck["reason"] + f' ({recheck["meta"]})', small, secondary)
-        elif questioned:
-            text.add("Claude found a problem with this comment. Re-check with Copilot has Copilot's Verification "
-                     "agent check Claude's concerns, and its version if it wrote one, against the code, then keep, "
-                     "correct or drop the comment. It uses AI credits.", small, secondary)
+    def _can_edit(self, c):
+        """Not while Copilot re-checks the comment: its verdict is about the text it was given, and a correction
+        would replace the edit."""
+        if not self.actions.get("explanation"):
+            return True
+        recheck = self.actions["explanation"](c)["recheck"] or {}
+        return recheck.get("status") not in ("preparing", "running")
 
-    def _recheck(self):
-        c = self.explaining
+    def _step(self, c=None):
+        """Take the comment's next step: explain it (again), or have Copilot re-check it. From the link in its row,
+        which also shows it in the pane, or the pane's button."""
+        c = c or self.explaining
         if c is None:
             return
-        self.recheck_error = self.actions["recheck"](c)
-        if self.recheck_error:
+        changed = self.explaining is not c
+        self.explaining = c
+        self.recheck_error = None
+        st = self._state(c, self.actions["explanation"](c))
+        if st["action"] == "recheck" and any(d is c for i, d in enumerate(self.comments) if i in self.editing):
+            self.recheck_error = "Save or cancel your edit first: Copilot re-checks the comment as it is now."
             NSBeep()
+        elif st["action"] == "recheck":
+            self.recheck_error = self.actions["recheck"](c)
+            if self.recheck_error:
+                NSBeep()
+        elif st["action"] == "explain":
+            self.actions["explain"](c)
         self.explanation_changed()
+        if changed:
+            self.pane["text"].scrollPoint_(NSMakePoint(0, 0))
 
     def _subtitle(self):
         """The line under the PR's title."""
@@ -1329,8 +1382,11 @@ class ReviewWindow:
         count = f'{n} comment{"s" if n != 1 else ""} to push' if n else "Nothing to push"
         if self.past:
             count = self.past["line"]
+        tally = ""
+        if self.actions.get("explanation") and self.comments:
+            tally = flow.counts([self._state(c, self.actions["explanation"](c)) for c in self.comments])
         return (f'by {self.pr["author"]} · {count} · {self.aic["total"]:.1f} AI credits in total'
-                + (" · ⚠︎ new commits since this review" if self.stale else ""))
+                + (" · ⚠︎ new commits since this review" if self.stale else "") + (f" · {tally}" if tally else ""))
 
     def result_changed(self):
         """A re-check corrected a comment in self.result, or dropped one: show what's
@@ -1352,7 +1408,11 @@ class ReviewWindow:
         c = self.explaining
         if c is None:
             return
-        if self.actions["explanation"](c)["status"] == "running":
+        info = self.actions["explanation"](c)
+        if (info["recheck"] or {}).get("status") in ("preparing", "running"):
+            NSBeep()  # wait for Copilot's verdict: it may change the comment
+            return
+        if info["status"] == "running":
             self.actions["stop_explain"](c)
         else:
             self.actions["explain"](c)
@@ -1451,15 +1511,16 @@ class ReviewWindow:
             button.setFrameOrigin_(NSMakePoint(x, 14))
             x -= 8
 
-    def _link(self, title, callback, targets):
-        """A borderless button that looks like a link."""
+    def _link(self, title, callback, targets, small=False):
+        """A borderless button that looks like a link; small: in the size of the comment's details."""
         target = ButtonTarget.alloc().init()
         target.callback = callback
         targets.append(target)
         link = NSButton.buttonWithTitle_target_action_(title, target, "fire:")
         link.setBordered_(False)
         link.setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_(title, {
-            NSFontAttributeName: NSFont.systemFontOfSize_(13),
+            NSFontAttributeName: NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold) if small
+            else NSFont.systemFontOfSize_(13),
             NSForegroundColorAttributeName: NSColor.linkColor(),
         }))
         link.setRefusesFirstResponder_(True)  # no focus ring on it when the window opens
@@ -3134,6 +3195,8 @@ class PRReviewerApp(rumps.App):
                     entry.update(status="done", answer_model=answer["model"], seconds=answer["seconds"],
                                  verdict=answer["verdict"])
                     self.explain_texts[(key, job["session"], cid)] = answer
+                    self._add_step(job, cid, {"who": "claude", "verdict": answer["verdict"], "hash": entry["hash"]},
+                                   edits_since=entry["started"])
                 except RuntimeError as e:
                     entry.update(status="failed", error=str(e))
                 entry["finished"] = time.time()
@@ -3151,14 +3214,18 @@ class PRReviewerApp(rumps.App):
         running, done or failed, "text", "error", "meta": the model, effort and time, "stale": the comment was
         edited since, "verdict": Claude's on the comment, "correct", "partly", "incorrect" or None, "concern",
         "correction": the comment as Claude would post it instead, see claude_explain.split_correction,
-        "recheck": see recheck_info()}."""
+        "recheck": see recheck_info(), "steps": the loop that settles the comment so far, see _add_step, "finished":
+        when the explanation ended}."""
         cid = str(comment["id"])
         entry = self._explain_entry(key, session, cid)
+        job = self.state["reviews"].get(key) or {}
         info = {"status": None, "text": "", "error": "", "meta": "", "stale": False, "verdict": None,
-                "concern": None, "correction": None, "recheck": self.recheck_info(key, session, cid)}
+                "concern": None, "correction": None, "recheck": self.recheck_info(key, session, cid),
+                "steps": list(job.get("steps", {}).get(cid, [])) if job.get("session") == session else [],
+                "finished": None}
         if entry is None:
             return info
-        info["status"] = entry["status"]
+        info.update(status=entry["status"], finished=entry.get("finished"))
         effort = {"xhigh": "extra high"}.get(entry["effort"], entry["effort"]) + " effort"
         model = "Claude Code's default model" if entry["model"] == "default" else entry["model"].title()
         if entry["status"] in ("preparing", "running"):
@@ -3282,6 +3349,9 @@ class PRReviewerApp(rumps.App):
                     outcome = copilot_review.read_recheck(workdir, cid)
                     entry.update(status="done", reason=outcome["reason"],
                                  outcome=self._apply_recheck(key, job, cid, outcome) or "gone")
+                    comment = self._comment_now(key, cid)
+                    self._add_step(job, cid, {"who": "copilot", "outcome": entry["outcome"],
+                                              "hash": claude_explain.comment_hash(comment) if comment else None})
                 except (RuntimeError, OSError) as e:
                     entry.update(status="failed", error=str(e))
                 entry.update(finished=time.time(), credits=round(spent["total"], 3))
@@ -3296,6 +3366,27 @@ class PRReviewerApp(rumps.App):
                 threading.Thread(target=claude_explain.release_checkout, args=(workdir,), daemon=True).start()
                 self._explanation_changed(key)
                 self._render()
+
+    @staticmethod
+    def _add_step(job, cid, step, edits_since=None):
+        """A step of the loop that settles a comment is done: Claude explained it, Copilot re-checked it, or I edited
+        it. Kept in the review's "steps": {comment id: [step]}, oldest first, see flow.steps; "hash" is the comment
+        as it was right after the step. edits_since: when the step started; my edits since then come after it, as
+        it was about the text from before them."""
+        done = job.setdefault("steps", {}).setdefault(cid, [])
+        at = len(done)
+        while edits_since is not None and at and done[at - 1]["who"] == "you" and done[at - 1]["at"] >= edits_since:
+            at -= 1
+        done.insert(at, dict(step, at=time.time()))
+
+    def _comment_now(self, key, cid):
+        """The comment with id cid as the review has it now, from the open window if there is one, or None."""
+        window = self.windows.get(key)
+        try:
+            result = window.result if window else copilot_review.read_result(review_dir(key))
+        except Exception:
+            return None
+        return next((c for c in result["comments"] if str(c["id"]) == cid), None)
 
     def _apply_recheck(self, key, job, cid, outcome):
         """Apply the verdict to the review's result, the one in its open window if there is one, and save it."""
@@ -3314,12 +3405,12 @@ class PRReviewerApp(rumps.App):
 
     def recheck_info(self, key, session, cid):
         """What the review window shows of a comment's re-check: None when there's none, else {"status",
-        "meta", "outcome", "reason", "error"}."""
+        "meta", "outcome", "reason", "error", "finished"}."""
         entry = self._recheck_entry(key, session, cid)
         if entry is None:
             return None
         info = {"status": entry["status"], "outcome": entry.get("outcome"), "reason": entry.get("reason") or "",
-                "error": entry.get("error") or "", "meta": ""}
+                "error": entry.get("error") or "", "meta": "", "finished": entry.get("finished")}
         if entry["status"] in ("preparing", "running"):
             seconds = int(time.time() - entry["started"])
             so_far = copilot_review.credits_so_far(entry["session"]) if entry["status"] == "running" else None
@@ -3339,6 +3430,18 @@ class PRReviewerApp(rumps.App):
             rumps.alert(f"Couldn't save the edit to the review of {key}", str(e))
             return
         job["must_fix"] = sum(1 for c in result["comments"] if c["severity"] == "MUST-FIX")
+        for c in result["comments"]:  # an edit since the last step is a step of mine
+            done = job.get("steps", {}).get(str(c["id"]))
+            current = claude_explain.comment_hash(c)
+            if done and done[-1].get("hash") not in (None, current):
+                # edits in a row are one step, the latest text; not across an explanation or a re-check started
+                # since: it's about the text from before this edit
+                started = max([e.get("started", 0) for e in (job.get(kind, {}).get(str(c["id"]))
+                                                             for kind in ("explains", "rechecks")) if e] or [0])
+                if done[-1]["who"] == "you" and done[-1]["at"] > started:
+                    done[-1].update(hash=current, at=time.time())
+                else:
+                    self._add_step(job, str(c["id"]), {"who": "you", "hash": current})
         self._save_state()
         self._render()
 

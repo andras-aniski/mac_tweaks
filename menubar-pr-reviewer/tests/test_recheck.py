@@ -6,6 +6,7 @@ import pytest
 
 import claude_explain
 import copilot_review
+import flow
 import history
 import pr_reviewer as m
 from conftest import NOW, key, load, make_pr
@@ -65,6 +66,13 @@ def comment_of(app, cid=0):
     return next(c for c in result["comments"] if c["id"] == cid)
 
 
+def where(app, comment, gone=False):
+    """Where the comment is in the loop, as the review window shows it: (its trail, kind, button title)."""
+    info = app.explanation(key(1), "s", comment)
+    st = flow.state(info, gone=gone, edited=bool(comment.get("edited")))
+    return [label for label, _ in flow.trail(info, edited=bool(comment.get("edited")))], st["kind"], st["title"]
+
+
 def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -81,7 +89,7 @@ def test_the_explanation_says_whether_the_comment_is_right(app, review):
     info = app.explanation(key(1), "s", comment_of(app))
     assert info["verdict"] == "incorrect"
     assert info["text"] == "**What's wrong**: nothing: salePrice is never 0 (types.ts:8)."  # without the verdict line
-    assert m.ReviewWindow._mark(info) == ("explanation: incorrect", m.RED)
+    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect"], "you", "Re-check with Copilot")
 
 
 def test_split_verdict():
@@ -98,7 +106,8 @@ def test_a_recheck_that_drops_the_comment(app, review):
     (cid, concerns, options), = review
     assert cid == "0" and "salePrice is never 0" in concerns and concerns.endswith("Verdict: incorrect")
     assert options == {"model": None, "effort": "medium", "context": "long_context"}  # the review settings
-    assert m.ReviewWindow._mark(app.explanation(key(1), "s", comment)) == ("re-checking with Copilot…", m.BLUE)
+    info = app.explanation(key(1), "s", comment)
+    assert flow.state(info)["kind"] == "busy" and flow.state(info)["text"] == "Copilot re-checking…"
 
     finish(app, {"verdict": "rejected", "reason": "Right: types.ts:8 makes salePrice positive."})
     info = app.recheck_info(key(1), "s", "0")
@@ -113,6 +122,7 @@ def test_a_recheck_that_drops_the_comment(app, review):
     assert (event["outcome"], event["credits"], event["agents"]) == ("dropped", 2.5, [["Verification", 2.5]])
     month = history.spending(history.load(m.history_path()))[2]
     assert month[1] == 2.5 and month[2] == 0  # its credits count, but it isn't a review
+    assert where(app, comment, gone=True) == (["Copilot", "Claude: incorrect", "Copilot dropped it"], "done", None)
 
 
 PARTLY = ("**Concern:** Removing the fallback already fails a test, so the claim is wrong.\n\n"
@@ -258,14 +268,15 @@ def test_a_recheck_that_corrects_the_comment(app, review):
     assert (corrected["severity"], corrected["body"]) == ("NITPICK", "Better as `??`.")
     assert corrected["verification"]["verdict"] == "corrected"
     info = app.explanation(key(1), "s", corrected)
-    assert info["stale"] and m.ReviewWindow._mark(info) is None  # Claude explained the old text
+    assert info["stale"]  # Claude explained the old text: it explains the new one next
+    assert where(app, corrected) == (["Copilot", "Claude: incorrect", "Copilot corrected it"], "you", "Explain again")
 
 
 def test_a_recheck_that_keeps_the_comment(app, review):
     app.recheck(key(1), "s", comment_of(app))
     finish(app, {"verdict": "confirmed", "reason": "salePrice can be 0: see the coupon import."})
-    info = app.explanation(key(1), "s", comment_of(app))
-    assert m.ReviewWindow._mark(info) == ("explanation: incorrect · Copilot re-checked and kept it", m.RED)
+    # Claude answers Copilot's reason next
+    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect", "Copilot kept it"], "you", "Explain again")
 
 
 def test_the_open_window_gets_the_verdict(app, review):
@@ -349,8 +360,10 @@ def test_the_recheck_prompt_has_the_comment_and_the_concerns():
 
 
 def test_an_explanation_without_a_verdict_is_marked_grey(app, review):
-    info = dict(app.explanation(key(1), "s", comment_of(app)), verdict=None)  # e.g. explained before verdicts
-    assert m.ReviewWindow._mark(info) == ("explanation without a verdict: explain again", m.GRAY)
+    info = dict(app.explanation(key(1), "s", comment_of(app)), verdict=None, steps=[])  # e.g. before verdicts
+    assert [label for label, tone in flow.trail(info)] == ["Copilot", "Claude: no verdict"]
+    assert flow.trail(info)[1][1] == "gray"
+    assert flow.state(info)["kind"] == "you" and flow.state(info)["title"] == "Explain again"
 
 
 class WindowStub:
@@ -493,10 +506,11 @@ def open_window(comments, past=None):
 def test_the_window_counts_what_is_left_once_a_recheck_drops_a_comment():
     comments = [dict(c, id=i) for i, c in enumerate(COMMENTS)]
     window = open_window(comments)
-    assert window._subtitle() == "by ann · 2 comments to push · 1.5 AI credits in total"
+    # explanations without a verdict: each waits for me to explain it again
+    assert window._subtitle() == "by ann · 2 comments to push · 1.5 AI credits in total · 2 waiting for you"
     window.result["comments"].pop(0)
     window.result_changed()
-    assert window.sub.text == "by ann · 1 comment to push · 1.5 AI credits in total"
+    assert window.sub.text == "by ann · 1 comment to push · 1.5 AI credits in total · 1 waiting for you"
     window.result["comments"].pop(0)
     window.result_changed()
     assert window.sub.text == "by ann · Nothing to push · 1.5 AI credits in total"
@@ -505,3 +519,226 @@ def test_the_window_counts_what_is_left_once_a_recheck_drops_a_comment():
 def test_a_past_review_says_what_became_of_it():
     window = open_window([dict(COMMENTS[0], id=0)], past={"line": "approved"})
     assert window._subtitle() == "by ann · approved · 1.5 AI credits in total"
+
+
+# where a comment is in the loop: Claude explains, Copilot re-checks, until both agree
+
+def test_the_loop_goes_round_until_both_agree(app, review):
+    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect"], "you", "Re-check with Copilot")
+    app.recheck(key(1), "s", comment_of(app))
+    finish(app, {"verdict": "confirmed", "reason": "salePrice can be 0: see the coupon import."})
+    explain_partly(app)  # Claude answers Copilot's reason, and still finds it overstated
+    trail = ["Copilot", "Claude: incorrect", "Copilot kept it", "Claude: partly correct"]
+    assert where(app, comment_of(app)) == (trail, "you", "Re-check with Copilot (round 2)")
+    app.recheck(key(1), "s", comment_of(app))
+    assert where(app, comment_of(app))[1] == "busy"
+    finish(app, {"verdict": "corrected", "reason": "Only the guard is untested.", "severity": "nit",
+                 "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
+    trail.append("Copilot corrected it")
+    assert where(app, comment_of(app)) == (trail, "you", "Explain again")
+    explain_partly(app, "**What's wrong**: the guard has no test.\n\nVerdict: correct")
+    assert where(app, comment_of(app)) == (trail + ["Claude agrees"], "done", None)
+    info = app.explanation(key(1), "s", comment_of(app))
+    assert flow.state(info)["text"] == "both agree"
+
+
+def test_an_edit_is_a_step_of_mine(app, review):
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    app._save_edits(key(1), "s", result)  # nothing changed: no step
+    assert [s["who"] for s in app.state["reviews"][key(1)]["steps"]["0"]] == ["claude"]
+    edited = next(c for c in result["comments"] if c["id"] == 0)
+    edited.update(body="Use `??` here.", edited=True)
+    app._save_edits(key(1), "s", result)
+    assert where(app, edited) == (["Copilot", "Claude: incorrect", "you edited it"], "you", "Explain again")
+    assert flow.state(app.explanation(key(1), "s", edited))["text"] == "edited since the explanation"
+    explain_partly(app, "**What's wrong**: nothing now.\n\nVerdict: correct")
+    assert flow.state(app.explanation(key(1), "s", comment_of(app)), edited=True)["text"] == \
+        "Claude agrees with your edit"
+
+
+def test_a_comment_edited_before_its_first_explanation():
+    info = {"status": None, "steps": []}
+    assert [label for label, _ in flow.trail(info, edited=True)] == ["Copilot", "you edited it"]
+    st = flow.state(info, edited=True)
+    assert (st["kind"], st["title"]) == ("you", "Explain")
+
+
+def test_steps_of_a_review_from_before_they_were_kept_come_from_its_last_explanation_and_recheck():
+    kept_then_explained = {"status": "done", "verdict": "partly", "finished": 30,
+                           "recheck": {"status": "done", "outcome": "kept", "finished": 20}}
+    assert [label for label, _ in flow.trail(kept_then_explained)] == [
+        "Copilot", "Copilot kept it", "Claude: partly correct"]
+    assert flow.state(kept_then_explained)["action"] == "recheck"
+    explained_then_kept = dict(kept_then_explained, finished=10)
+    assert flow.state(explained_then_kept)["title"] == "Explain again"  # Claude answers Copilot next
+
+
+def test_a_failed_recheck_is_tried_again():
+    info = {"status": "done", "verdict": "incorrect", "finished": 10, "steps": [{"who": "claude", "verdict": "incorrect"}],
+            "recheck": {"status": "failed", "error": "No verdict.", "finished": 20}}
+    st = flow.state(info)
+    assert (st["kind"], st["text"], st["title"]) == ("you", "the re-check failed", "Re-check with Copilot")
+
+
+def test_a_failed_explanation_is_tried_again():
+    st = flow.state({"status": "failed", "steps": []})
+    assert (st["kind"], st["title"]) == ("you", "Explain again")
+
+
+def test_a_past_review_shows_the_loop_without_a_next_step():
+    info = {"status": "done", "verdict": "partly", "steps": [{"who": "claude", "verdict": "partly"}]}
+    assert flow.state(info, past=True)["action"] is None
+    assert flow.state(dict(info, verdict="correct"), past=True)["text"] == "both agree"
+    assert flow.state({"status": None}, past=True)["kind"] is None
+
+
+def test_a_long_loop_keeps_the_first_and_latest_steps():
+    rounds = [{"who": "claude", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 5
+    labels = [label for label, _ in flow.trail({"steps": rounds})]
+    assert len(labels) == flow.LONG and labels[:2] == ["Copilot", "…"]
+    assert labels[-1] == "Copilot kept it"
+
+
+def test_the_tally():
+    states = [{"kind": "you", "text": ""}, {"kind": "you", "text": ""}, {"kind": "busy", "text": ""},
+              {"kind": "done", "text": "both agree"}, {"kind": "done", "text": "dropped"}]
+    assert flow.counts(states) == "2 waiting for you · 1 running · 1 agreed"
+    assert flow.counts([]) == ""
+
+
+def test_explain_again_waits_for_copilots_verdict():
+    """Explain again during a re-check would explain a comment Copilot may be about to change."""
+    explained = []
+    window = m.ReviewWindow.__new__(m.ReviewWindow)
+    info = {"status": "done", "recheck": {"status": "running"}}
+    window.__dict__.update(explaining={"id": 0}, explanation_changed=lambda: None,
+                           actions={"explanation": lambda c: info, "explain": explained.append,
+                                    "stop_explain": explained.append})
+    window._again()
+    assert explained == []
+    info["recheck"] = {"status": "done", "outcome": "kept"}
+    window._again()
+    assert explained == [{"id": 0}]
+
+
+def test_each_state_says_whats_going_on_and_what_to_do():
+    busy = flow.state({"status": "done", "verdict": "partly", "recheck": {"status": "running"}})
+    assert (busy["kind"], busy["action"]) == ("busy", None) and busy["why"].startswith("Copilot is checking")
+    assert flow.state({"status": "running"})["why"].startswith("Claude is reading")
+    mine = flow.state({"status": "done", "verdict": "partly", "steps": [{"who": "claude", "verdict": "partly"}]})
+    assert mine["why"] == ("Claude disagrees with the comment: have Copilot check Claude's concerns. "
+                           "Click Re-check with Copilot.")
+    agreed = flow.state({"status": "done", "verdict": "correct", "steps": [{"who": "claude", "verdict": "correct"}]})
+    assert agreed["why"].endswith("Nothing left to do.")
+
+
+def test_an_edit_after_a_failed_recheck_asks_for_an_explanation_first():
+    """A re-check needs a current explanation: Re-check with Copilot would be refused."""
+    info = {"status": "done", "verdict": "incorrect", "finished": 10, "stale": True,
+            "steps": [{"who": "claude", "verdict": "incorrect"}, {"who": "you"}],
+            "recheck": {"status": "failed", "finished": 20}}
+    st = flow.state(info)
+    assert (st["action"], st["text"]) == ("explain", "edited since the explanation")
+
+
+def test_an_edit_while_claude_explains_comes_after_its_verdict(app, review):
+    """Claude explained the text from before the edit: its verdict goes before the edit in the trail."""
+    explain_again = comment_of(app)
+    app.explain(key(1), "s", explain_again)
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    edited = next(c for c in result["comments"] if c["id"] == 0)
+    edited.update(body="Use `??` here.", edited=True)
+    app._save_edits(key(1), "s", result)  # while Claude explains
+    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
+        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
+        "result": "**What's wrong**: nothing.\n\nVerdict: correct"})
+    app.explain_procs[(key(1), "0")].code = 0
+    app._check_explains()
+    trail, kind, title = where(app, edited)
+    assert trail == ["Copilot", "Claude: incorrect", "Claude agrees", "you edited it"]
+    assert (kind, title) == ("you", "Explain again")
+
+
+def test_edits_in_a_row_are_one_step(app, review):
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    edited = next(c for c in result["comments"] if c["id"] == 0)
+    for body in ("Use `??` here.", "Use `??` instead of `||`."):
+        edited.update(body=body, edited=True)
+        app._save_edits(key(1), "s", result)
+    assert where(app, edited)[0] == ["Copilot", "Claude: incorrect", "you edited it"]
+
+
+def test_the_pane_isnt_redrawn_under_a_selection():
+    """Every second while Claude or Copilot works: not while I'm selecting text in the pane, which it would clear."""
+    from types import SimpleNamespace
+
+    class Label:
+        def setStringValue_(self, text):
+            self.text = text
+
+    selection = SimpleNamespace(length=0)
+    filled = []
+    window = m.ReviewWindow.__new__(m.ReviewWindow)
+    window.__dict__.update(
+        explaining={"id": 0}, _fill_pane=lambda scroll=True: filled.append(scroll),
+        pane={"text": SimpleNamespace(selectedRange=lambda: selection), "meta": Label()},
+        actions={"explanation": lambda c: {"status": "running", "meta": "Opus · high effort · 0:42",
+                                           "recheck": None}})
+    window.tick()
+    assert filled == [False]
+    selection.length = 5
+    window.tick()
+    assert filled == [False] and window.pane["meta"].text == "Opus · high effort · 0:42"
+
+
+def test_an_edit_before_explaining_again_isnt_merged_with_one_made_during_it(app, review, monkeypatch):
+    """Claude explained the first edit: the second one, made while it worked, is a step of its own after it."""
+    clock = iter(range(1000, 2000, 10))
+    monkeypatch.setattr(m.time, "time", lambda: next(clock))
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    edited = next(c for c in result["comments"] if c["id"] == 0)
+    edited.update(body="Use `??` here.", edited=True)
+    app._save_edits(key(1), "s", result)
+    app.explain(key(1), "s", edited)
+    edited.update(body="Use `??` instead of `||`.")
+    app._save_edits(key(1), "s", result)  # while Claude explains the first edit
+    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
+        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
+        "result": "**What's wrong**: nothing.\n\nVerdict: correct"})
+    app.explain_procs[(key(1), "0")].code = 0
+    app._check_explains()
+    assert where(app, edited)[0] == ["Copilot", "Claude: incorrect", "you edited it", "Claude agrees", "you edited it"]
+
+
+def stub_window(comment, info, editing=None):
+    """A ReviewWindow showing one comment, as its methods see it, without AppKit."""
+    started = []
+    window = m.ReviewWindow.__new__(m.ReviewWindow)
+    window.__dict__.update(
+        comments=[comment], past=None, explaining=comment, editing=editing or {}, recheck_error=None,
+        explanation_changed=lambda: None, pane={"text": None},
+        actions={"explanation": lambda c: info, "recheck": lambda c: started.append(c) or None,
+                 "explain": started.append})
+    return window, started
+
+
+def test_no_edit_while_copilot_rechecks_the_comment():
+    """Copilot's verdict is about the text it was given: a correction would replace the edit."""
+    comment = {"id": 0, "edited": False}
+    info = {"status": "done", "verdict": "partly", "stale": False, "recheck": {"status": "running"}}
+    window, _ = stub_window(comment, info)
+    assert not window._can_edit(comment)
+    info["recheck"] = {"status": "done", "outcome": "kept"}
+    assert window._can_edit(comment)
+
+
+def test_no_recheck_while_the_comment_is_being_edited():
+    comment = {"id": 0, "edited": False}
+    info = {"status": "done", "verdict": "partly", "stale": False, "recheck": None,
+            "steps": [{"who": "claude", "verdict": "partly"}]}
+    window, started = stub_window(comment, info, editing={0: {"body": "draft"}})
+    window._step(comment)
+    assert started == [] and window.recheck_error.startswith("Save or cancel your edit")
+    window.editing = {}
+    window._step(comment)
+    assert started == [comment] and window.recheck_error is None
