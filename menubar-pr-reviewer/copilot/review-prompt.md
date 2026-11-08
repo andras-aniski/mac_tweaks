@@ -3,7 +3,7 @@ You are reviewing the GitHub pull request {{key}}. Work only from the local file
 The current directory is the review folder. Everything you need is in it:
 
 - `checkout/`: the PR's head commit. Run git from inside it, e.g. `cd checkout && git diff {{base}}...HEAD` for the change and `cd checkout && git log {{base}}..HEAD` for its commits. The base branch is `{{base}}`. Don't use `git -C`.
-- `context/pr.md`: title, author, description and linked issues. The acceptance criteria are there, if the PR has any. It also lists the repo's admins (its tech lead and architects), if it has any, and marks the author `(admin)` when they're one.
+- `context/pr.md`: title, author, description and linked GitHub issues. The acceptance criteria are there or in the Jira tickets the PR names, which `prr-acceptance` opens. It also lists the repo's admins (its tech lead and architects), if it has any, and marks the author `(admin)` when they're one.
 - `context/diff.patch`: the PR's diff.
 - `context/existing-comments.md`: every comment and approval already on the PR, by anyone. The admins' ones are marked `(admin)`.
 
@@ -22,7 +22,7 @@ Steps:
    - Drop duplicates between them: same root cause, one comment. Keep the wording of the subagent whose question above the finding answers, add the others' evidence to it, and keep the highest justified level. Note every subagent that found it: they go in its `sources`.
    - Drop every finding that an existing comment already makes, even in other words, whoever wrote it.
    - Drop findings about removed or unchanged code: only what the PR adds or changes counts. The exception is a `prr-docs` finding about a doc rewrite that drops a requirement.
-   - Read each subagent's `notes`. When one says something couldn't be checked and the author has to act on it (e.g. a linked issue that couldn't be read, or a review guideline that needs a ticket or service), add one general `QUESTION` saying what couldn't be checked and what the author should do. Otherwise leave the notes out.
+   - Read each subagent's `notes`. When one says something couldn't be checked and the author has to act on it (e.g. a review guideline that needs a service you can't reach), add one general `QUESTION` saying what couldn't be checked and what the author should do. Otherwise leave the notes out. A Jira ticket that couldn't be opened is the reviewer's to fix, not the author's: it goes in `tickets`, never in a comment.
    - Keep only findings worth a reviewer's comment: no praise, no speculation, no restating what the code does.
    - Drop findings that rest on an estimate of a measurable limit (lines, characters, sizes) rather than a measured value over it, and findings that only ask the author to run a check the repo's CI already runs.
    - Apply the facts rule, the confidence rule and the admins rule below to every finding, whatever level the subagent gave it. Findings from `prr-conventions` stay `QUESTION`s: those conventions are inferred from examples, so they're never certain.
@@ -48,9 +48,14 @@ Steps:
       "source": "code",
       "sources": ["code", "tests"]
     }
+  ],
+  "tickets": [
+    {"key": "ABC-123", "read": true, "reason": ""}
   ]
 }
 ```
+
+- `tickets` is `prr-acceptance`'s `tickets` list as it gave it: the Jira tickets the PR names, and whether they could be opened. An empty list when it names none or `prr-acceptance` didn't run.
 
 - **Facts rule.** Every comment rests on what was read in the files, and says where (file and line, doc, acceptance criterion). Nothing is invented or assumed: no API, prop, file, behaviour, test, doc or convention that wasn't opened and checked. Nothing is overstated: the scope, the impact and the level are what the evidence shows, not more. Words like "duplicates", "redundant", "unused", "untested", "always" or "breaks" need the comparison, search or trace behind them. When you merge findings or reword them, don't add claims the subagents didn't check. A missed comment costs less than a wrong or overstated one.
 - **Confidence rule.** Only state a problem, or suggest a fix, when you're confident: you checked it in the code or the docs, and the fix follows from what you found.

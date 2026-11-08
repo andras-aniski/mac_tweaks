@@ -47,6 +47,12 @@ class InlineThread:
         self.target(*self.args)
 
 
+@pytest.fixture(autouse=True)
+def no_mcp_config(tmp_path, monkeypatch):
+    """Copilot's MCP servers come from a scratch file, none by default, never the real one."""
+    monkeypatch.setattr(m.copilot_review, "MCP_CONFIG", str(tmp_path / "mcp-config.json"))
+
+
 @pytest.fixture
 def notes(monkeypatch):
     """The notifications the app shows, by title."""

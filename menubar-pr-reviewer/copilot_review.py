@@ -19,6 +19,7 @@ COPILOT_DIR = os.path.join(TOOL_DIR, "copilot")  # .github/agents/*.agent.md (lo
 PROMPT_PATH = os.path.join(COPILOT_DIR, "review-prompt.md")
 SESSION_STATE = os.path.expanduser("~/.copilot/session-state")
 COPILOT_SETTINGS = os.path.expanduser("~/.copilot/settings.json")
+MCP_CONFIG = os.path.expanduser("~/.copilot/mcp-config.json")
 NANO_AIU = 1e9  # per AI credit
 RETRY_DELAYS = (1, 3)  # seconds before each retry of a GitHub request a flaky connection dropped
 CLONE_LOCKS = {}  # clone path -> Lock: reviews of one repo would race on its refs (cannot lock ref 'origin/master')
@@ -59,6 +60,15 @@ EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]  # --reas
 CONTEXTS = ["default", "long_context"]  # --context: the context window tier
 # a backstop: deny rules win over allow rules
 DENIED_TOOLS = ["shell(gh)", "shell(git push)", "shell(git fetch)", "shell(curl)", "shell(wget)", "url"]
+# The Jira tickets a PR names are read with the Atlassian MCP server from ~/.copilot/mcp-config.json, signed in as
+# me. Copilot runs read-only MCP tools without asking; the ones that write are denied by name, as a backstop.
+ATLASSIAN_READ_TOOLS = ["getJiraIssue", "getAccessibleAtlassianResources"]
+ATLASSIAN_WRITE_TOOLS = [
+    "addCommentToJiraIssue", "addWorklogToJiraIssue", "createIssueLink", "createJiraIssue", "editJiraIssue",
+    "transitionJiraIssue", "createConfluenceFooterComment", "createConfluenceInlineComment", "createConfluencePage",
+    "updateConfluencePage",
+]
+TICKET_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+")
 
 CONTEXT_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -430,6 +440,10 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
     ]
     cmd += [f"--allow-tool=shell({command})" for command in ALLOWED_SHELL]
     cmd += [f"--deny-tool={tool}" for tool in DENIED_TOOLS]
+    server = atlassian_server()
+    if server:
+        cmd += [f"--allow-tool={server}({tool})" for tool in ATLASSIAN_READ_TOOLS]
+        cmd += [f"--deny-tool={server}({tool})" for tool in ATLASSIAN_WRITE_TOOLS]
     if model:
         cmd += ["--model", model]
     if effort:
@@ -445,6 +459,78 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
     with open(os.path.join(files, "copilot.log"), "w") as log:
         return subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def atlassian_server(path=None):
+    """The name of the Atlassian MCP server in Copilot's config, or None when there's none."""
+    try:
+        with open(path or MCP_CONFIG) as f:
+            servers = json.load(f).get("mcpServers") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    return next((name for name, server in servers.items()
+                 if isinstance(server, dict) and re.match(r"https://([\w-]+\.)*atlassian\.com/",
+                                                          str(server.get("url") or ""))), None)
+
+
+def mcp_status(workdir, server):
+    """The MCP server's last status in the run's log ("connected", "needs-auth", "failed", ...), None if it isn't
+    there."""
+    status = None
+    try:
+        with open(os.path.join(workdir, "copilot.log"), errors="ignore") as f:
+            for line in f:
+                if server not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                data = event.get("data") or {}
+                if event.get("type") == "session.mcp_server_status_changed" and data.get("serverName") == server:
+                    status = data.get("status")
+    except FileNotFoundError:
+        pass
+    return status
+
+
+SIGN_IN = "Atlassian needs you to sign in again"
+
+
+def note_access(workdir, result, server=None):
+    """Put the reason I can fix in place of Copilot's for each ticket it couldn't open: Atlassian wanted a sign-in,
+    didn't connect, or isn't set up. Returns whether it changed anything."""
+    unread = [t for t in result["tickets"] if not t["read"]]
+    if not unread:
+        return False
+    server = server or atlassian_server()
+    status = mcp_status(workdir, server) if server else None
+    if not server:
+        reason = "no Atlassian MCP server is set up in Copilot"
+    elif status == "needs-auth":
+        reason = SIGN_IN
+    elif status not in (None, "connected"):
+        reason = f"Copilot's Atlassian MCP server didn't connect ({status})"
+    else:
+        return False
+    for ticket in unread:
+        ticket["reason"] = reason
+    return True
+
+
+def unread_tickets(result):
+    """The tickets the review couldn't open, [{"key", "read", "reason"}]."""
+    return [t for t in result.get("tickets") or [] if not t["read"]]
+
+
+def tickets(value):
+    """result.json's "tickets", each {"key", "read", "reason"}; entries without a ticket key are dropped."""
+    found = []
+    for t in value if isinstance(value, list) else []:
+        if isinstance(t, dict) and isinstance(t.get("key"), str) and TICKET_KEY.fullmatch(t["key"].strip()):
+            found.append({"key": t["key"].strip(), "read": t.get("read") is True,
+                          "reason": str(t.get("reason") or "").strip()})
+    return found
 
 
 # --- Re-checking one comment ------------------------------------------------------
@@ -546,11 +632,12 @@ def read_result(workdir):
     """Copilot's comments: {"summary": str, "summary_edited": bool,
     "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
                   "verification"}],
-    "rejected": [{"title", "source", "reason"}]}; raises if missing.
+    "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "reason"}]}; raises if missing.
     id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
     CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
-    rejected: the findings the verifier turned down, with why."""
+    rejected: the findings the verifier turned down, with why.
+    tickets: the Jira tickets the PR names, whether Copilot could open them, and if not, why."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
     try:
@@ -588,7 +675,8 @@ def read_result(workdir):
                  "sources": sources(r), "reason": str(r.get("reason") or "").strip()}
                 for r in result.get("rejected") or [] if isinstance(r, dict)]
     return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
-            "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]]}
+            "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]],
+            "tickets": tickets(result.get("tickets"))}
 
 
 def sources(comment):

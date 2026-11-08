@@ -924,6 +924,19 @@ class ReviewWindow:
                 self.boxes[index] = box
 
         self.boxes = {}
+        unread = copilot_review.unread_tickets(self.result)
+        if unread:  # the acceptance check went without them; it's for me to fix, not the author
+            text = RichText().add("⚠︎ Couldn't open " + ", ".join(t["key"] for t in unread) + "\n", RichText().bold,
+                                  NSColor.systemRedColor())
+            for t in unread:
+                text.add(f'{t["key"]}: {t["reason"] or "no reason given"}\n', RichText().small, NSColor.systemRedColor())
+            if any(t["reason"] == copilot_review.SIGN_IN for t in unread):
+                text.add("Run copilot in a terminal and sign in to Atlassian under /mcp, then discard this review and "
+                         "review again.\n", RichText().small, NSColor.systemRedColor())
+            text.add(f'{"Its" if len(unread) == 1 else "Their"} acceptance criteria weren\'t checked.\n',
+                     RichText().small, secondary)
+            block(text, pad)
+            y += 18
         if self.summary:
             if self.summary_pushable:
                 checkbox(None, ticked=self.summary_picked)
@@ -2663,7 +2676,10 @@ class PRReviewerApp(rumps.App):
             detail = [(f' · {n} comment{"s" if n != 1 else ""}', GREEN if n else BLUE)]
             if must:
                 detail.append((f" ({must} must-fix)", RED))
-            return detail + [(f' · {job["credits"]["total"]:.1f} AIC', GREEN if n else BLUE)] + stale
+            detail.append((f' · {job["credits"]["total"]:.1f} AIC', GREEN if n else BLUE))
+            if job.get("unread_tickets"):  # its acceptance check went without them: signing in again may fix it
+                detail.append((f' · ⚠︎ couldn\'t open {", ".join(job["unread_tickets"])}', RED))
+            return detail + stale
         return [(" · review failed", RED)]
 
     def _repo_status(self, key, to_review):
@@ -2925,15 +2941,18 @@ class PRReviewerApp(rumps.App):
                 job["credits"] = {"total": 0.0, "agents": [], "tokens": 0, "models": []}
             try:
                 result = copilot_review.read_result(workdir)
-                if job.get("verified") and copilot_review.signed_off(result):
+                held = job.get("verified") and copilot_review.signed_off(result)
+                if copilot_review.note_access(workdir, result) or held:
                     copilot_review.save_result(workdir, result)  # what verification didn't sign off is held back
                 comments = result["comments"]
                 job["comments"] = len(comments)
                 job["must_fix"] = sum(1 for c in comments if c["severity"] == "MUST-FIX")
+                job["unread_tickets"] = [t["key"] for t in copilot_review.unread_tickets(result)]
                 job["status"] = "done"
                 n = job["comments"]
+                unread = f' · couldn\'t open {", ".join(job["unread_tickets"])}' if job["unread_tickets"] else ""
                 notify(f"Review of {key} is done",
-                       f'{n} comment{"s" if n != 1 else ""} · {job["credits"]["total"]:.1f} AI credits',
+                       f'{n} comment{"s" if n != 1 else ""} · {job["credits"]["total"]:.1f} AI credits{unread}',
                        partial(self._notification_clicked, {"review": key, "session": job["session"]}))
             except Exception as e:
                 job.update(status="failed", error=str(e))
