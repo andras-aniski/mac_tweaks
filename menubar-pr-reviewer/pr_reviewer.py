@@ -992,7 +992,7 @@ class ReviewWindow:
                     link.setFrameOrigin_(NSMakePoint(width - pad - link.frame().size.width, y))
                     doc.addSubview_(link)
                 y += 2
-                block(self._trail(c, info, st), indent, taken, on_click=select(c))
+                block(self._trail(c, info, st, full=False), indent, taken, on_click=select(c))
                 text = RichText()
                 concern = self._concern(info)
                 if concern:  # the reason, right under the trail
@@ -1218,26 +1218,30 @@ class ReviewWindow:
         return flow.state(info, gone=not any(c is d for d in self.comments), past=bool(self.past),
                           edited=bool(c.get("edited")))
 
-    def _trail(self, c, info, st, detail=""):
+    def _trail(self, c, info, st, detail="", full=True):
         """The loop so far, as a line: "Copilot › Claude: partly correct › Copilot kept it › your turn". Each step in
-        the colour of what it found, the one at work in blue, with detail (how long, and its AI credits)."""
+        the colour of what it found, the one at work in blue, with detail (how long, and its AI credits). Not full
+        (a comment's row): only the latest step and who has it now, e.g. "Copilot kept it › your turn", and only
+        "✓ both agree" once settled."""
         text = RichText()
         semi, small = NSFont.systemFontOfSize_weight_(11, NSFontWeightSemibold), text.small
         secondary = NSColor.secondaryLabelColor()
 
-        def part(label, rgb=None, plain=False, first=False):
-            if not first:
+        def part(label, rgb=None, plain=False):
+            if text.text.length():
                 text.add(" › ", small, secondary)
             nb = label.replace(" ", "\u00a0").replace("-", "\u2011")  # a step wraps as a whole
             text.add(nb, semi if rgb else small, color(rgb) if rgb else NSColor.labelColor() if plain else secondary)
 
-        for i, (label, tone) in enumerate(flow.trail(info, edited=bool(c.get("edited")))):
-            part(label, self.TONES[tone], plain=tone == "plain", first=i == 0)
+        agreed = st["kind"] == flow.DONE and st["text"] not in ("gone", "dropped")
+        if full or not agreed:  # a settled row says only that: its last step is Claude agreeing
+            for label, tone in flow.trail(info, edited=bool(c.get("edited")), latest=not full):
+                part(label, self.TONES[tone], plain=tone == "plain")
         if st["kind"] == flow.BUSY:
             part("⟳ " + st["text"] + (f" {detail}" if detail else ""), BLUE)
         elif st["kind"] == flow.YOU:
             part("your turn" + (f': {st["text"]}' if st["text"] else ""), ORANGE)
-        elif st["kind"] == flow.DONE and st["text"] not in ("gone", "dropped"):
+        elif agreed:
             part("✓ " + st["text"], GREEN)
         return text
 

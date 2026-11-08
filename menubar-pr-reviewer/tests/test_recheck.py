@@ -599,6 +599,13 @@ def test_a_long_loop_keeps_the_first_and_latest_steps():
     assert labels[-1] == "Copilot kept it"
 
 
+def test_a_row_shows_only_the_latest_step():
+    rounds = [{"who": "claude", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 3
+    assert flow.trail({"steps": rounds}, latest=True) == [("Copilot kept it", "plain")]
+    assert flow.trail({"status": None}, latest=True) == []  # just written: nothing after Copilot yet
+    assert flow.trail({"status": None}, edited=True, latest=True) == [("you edited it", "plain")]
+
+
 def test_the_tally():
     states = [{"kind": "you", "text": ""}, {"kind": "you", "text": ""}, {"kind": "busy", "text": ""},
               {"kind": "done", "text": "both agree"}, {"kind": "done", "text": "dropped"}]

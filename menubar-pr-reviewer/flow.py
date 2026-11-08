@@ -39,12 +39,15 @@ def label(step):
     return "you edited it", "plain"
 
 
-def trail(info, edited=False):
+def trail(info, edited=False, latest=False):
     """[(text, tone)] of the steps so far, starting with Copilot writing the comment. A long one keeps its first
-    step and the latest ones, with "…" between."""
+    step and the latest ones, with "…" between. With latest, only the latest step after Copilot writing the
+    comment, if any: the review window's rows show that, the pane the whole trail."""
     found = [label(s) for s in steps(info)]
     if edited and not any(s["who"] == "you" for s in steps(info)):
         found.insert(0, label({"who": "you"}))  # edited before steps were kept, or before the first explanation
+    if latest:
+        return found[-1:]
     found.insert(0, ("Copilot", "plain"))
     if len(found) > LONG:
         found = found[:1] + [("…", "gray")] + found[-(LONG - 2):]
