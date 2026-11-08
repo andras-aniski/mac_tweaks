@@ -11,29 +11,32 @@ Only a few shell commands are allowed: read-only git commands, `cd`, `ls`, `cat`
 
 Steps:
 
-1. Run these subagents in parallel with the task tool. Tell each one about the review folder layout above (the paths and the base ref).
+1. Run these subagents in parallel with the task tool. Give each one exactly this task, word for word, with nothing added, left out or reworded: "Review the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`." Their instructions already say what to check, how, and what to reply. The questions below are for you, to know whose finding is whose.
    - `prr-acceptance`: does the change satisfy the acceptance criteria?
    - `prr-docs`: does the change follow the repo's markdown docs and its own review guidelines, and does it update the docs where it should?
    - `prr-code`: is the change technically correct, secure and backwards compatible?
    - `prr-tests`: is the behaviour it changes covered by meaningful tests?
    - `prr-simplicity`: does it add complexity that could be removed without changing behaviour?
    - `prr-conventions`: does the change follow the conventions the repo already uses in that area (naming, patterns, structure, e.g. how the other endpoints handle errors)?
-2. Merge their findings:
+2. Check that each subagent covered the whole PR. List the changed files (`cd checkout && git diff --name-only {{base}}...HEAD`) and compare them with its `checked` list. When it left changed files out, skipped one for a reason that doesn't fit its check, or says in its `notes` that it didn't open the checkout or the changed files, run it once more with the task tool: the same task, then "Last time you didn't check these files: <their paths>. Check them now, the same way, and reply as before." Take the findings of both its replies. Run each subagent at most twice.
+3. Merge their findings:
    - Drop duplicates between them: same root cause, one comment. Keep the wording of the subagent whose question above the finding answers, add the others' evidence to it, and keep the highest justified level. Note every subagent that found it: they go in its `sources`.
+   - Look for the same problem elsewhere: when a finding is about a pattern (a missing check, a wrong call, a naming slip), search the diff for other places with that pattern. Open each one: where it has the same problem, name it in the same comment rather than adding a comment for it; where it doesn't, leave it out. Only list places you checked.
+   - Resolve findings that contradict each other, e.g. one asks to remove a helper and another to test it, or one asks to follow a pattern that another says is buggy. Read the code both point at and keep the one the evidence supports. When you can't tell, merge them into one `QUESTION` that gives both views and asks the author which holds.
    - Drop every finding that an existing comment already makes, even in other words, whoever wrote it.
    - Drop findings about removed or unchanged code: only what the PR adds or changes counts. The exception is a `prr-docs` finding about a doc rewrite that drops a requirement.
    - Read each subagent's `notes`. When one says something couldn't be checked and the author has to act on it (e.g. a review guideline that needs a service you can't reach), add one general `QUESTION` saying what couldn't be checked and what the author should do. Otherwise leave the notes out. A Jira ticket that couldn't be opened is the reviewer's to fix, not the author's: it goes in `tickets`, never in a comment.
-   - Keep only findings worth a reviewer's comment: no praise, no speculation, no restating what the code does.
+   - Drop praise, speculation and findings that only restate what the code does. Keep every other finding that holds under these rules, the small ones too: never drop one because it's minor, or because the review already has other comments. Its level says how much it matters.
    - Drop findings that rest on an estimate of a measurable limit (lines, characters, sizes) rather than a measured value over it, and findings that only ask the author to run a check the repo's CI already runs.
    - Apply the facts rule, the confidence rule and the admins rule below to every finding, whatever level the subagent gave it. Findings from `prr-conventions` stay `QUESTION`s: those conventions are inferred from examples, so they're never certain.
 <!-- prr-verify -->
-   - `prr-verify`: once the findings are merged, run this subagent with the task tool, and no other subagent after it. Give it the review folder layout and the base ref, and every finding left, as JSON, each with an `id` and its `severity`, `title`, `path`, `line`, `body` and `source`. Only what it signs off goes in the result:
+   - `prr-verify`: once the findings are merged, run this subagent with the task tool, and no other subagent after it. Give it exactly this task, word for word: "Verify these findings on the pull request {{key}} as your instructions describe. The current directory is the review folder, and the base ref is `{{base}}`.", followed by every finding left, as JSON, each with an `id` and its `severity`, `title`, `path`, `line`, `body` and `source`. Only what it signs off goes in the result:
      - `confirmed`: keep the finding as it is.
      - `corrected` or `question`: use its `severity`, `title` and `body` instead, and keep `path`, `line`, `source` and `sources`.
      - `rejected`, or no verdict for it: leave it out of `comments`, and list it under `rejected` instead.
      - Give each comment you keep `"verification": {"verdict": "confirmed", "note": "its reason"}`, with its verdict and reason. List each finding you leave out under the top-level `"rejected"` key, as `{"title": "…", "source": "code", "sources": ["code"], "reason": "its reason"}`. Don't change what it signed off, apart from the format rules below; don't verify the result again.
 <!-- /prr-verify -->
-3. Write `result.json` in the current directory, as JSON and nothing else:
+4. Write `result.json` in the current directory, as JSON and nothing else:
 
 ```json
 {

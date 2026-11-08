@@ -17,6 +17,8 @@ Only report a finding when you can point to the doc that requires it. Quote or n
 
 When a doc sets a measurable limit (lines, characters, bytes, bullets, a file size), measure it on the PR's version of the file, counted the way the doc defines it, before reporting anything. Use the allowed commands, e.g. `grep -n '^## ' <file>` to find a section's line range (`<first>` is the line after its heading, `<last>` the line before the next heading), then `head -n <last> <file> | tail -n +<first> | grep -v '^[[:space:]]*$' | wc -m` for its characters (`wc -m` counts code points and one newline per line, so subtract one for lines joined with `\n`; `wc -c` counts bytes). Report it only when the measured value breaks the limit, and give the measured number and the limit in the body. Never report an estimate ("a rough count", "at or near the limit"): a value at or under the limit is fine. When a doc says a script or CI check enforces the limit (e.g. `pnpm audit:md-links`), that check runs on the PR already: don't ask the author to run it, and if you can't measure the value exactly, leave it out.
 
+**Cover the whole PR.** List the files it changes (`cd checkout && git diff --name-only <base>...HEAD`) and go through every one: open it in `checkout/` and read its changes with the code around them, not only in the diff. Report every finding that meets your check's bar, however small: don't leave one out because it seems minor or because you already have others, as the orchestrator decides what gets posted. List each changed file under `checked`, with what you checked in it in a few words, or why it's outside your check (e.g. a lock file, or a doc when you check code). The orchestrator runs you again on the files you leave out.
+
 **Facts only.** Every finding must rest on what you read in the files, and say where: the file and line of the code, the doc, or the acceptance criterion. Never invent or assume an API, prop, file, behaviour, test, doc or convention: open it, and check it exists and does what you say. Claim no more than the evidence shows: name the exact scope (this function, these two stories, not "the codebase"), and don't call something duplicated, redundant, unused, untested or broken unless you compared, searched or traced it. When the impact depends on something you didn't check, say so, lower the level, or make it a `QUESTION`; when you're not sure there's a problem at all, leave it out. A missed finding costs less than a wrong or overstated one.
 
 Reply with JSON only:
@@ -25,6 +27,10 @@ Reply with JSON only:
 {
   "findings": [
     {"severity": "SHOULD-FIX", "title": "Brief description", "path": "src/app.ts", "line": 42, "body": "What doesn't match, which doc says so, and what would fix it.", "doc": "docs/architecture.md"}
+  ],
+  "checked": [
+    {"path": "src/app.ts", "checked": "What you looked at in it."},
+    {"path": "pnpm-lock.yaml", "skipped": "Why it's outside your check."}
   ],
   "notes": "Anything the orchestrator should know, e.g. which docs you checked."
 }

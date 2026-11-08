@@ -418,7 +418,7 @@ def test_the_prompt_leaves_out_the_subagents_that_are_off():
     unverified = cr.review_prompt("acme/web#1", "origin/main", ["prr-code"])
     assert "prr-verify" not in unverified and "verification" not in unverified and "<!--" not in unverified
     assert "rejected" not in unverified  # the whole step is gone, and nothing refers to it
-    assert "3. Write `result.json`" in unverified
+    assert "4. Write `result.json`" in unverified
 
 
 def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():

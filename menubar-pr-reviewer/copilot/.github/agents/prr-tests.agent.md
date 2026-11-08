@@ -18,6 +18,8 @@ The current directory is the review folder: the PR's context is in `context/` (`
 
 Report a gap only when it could hide a real problem: a user-visible regression, a bug coming back, corrupted contracts or state, money, security or privacy, or a failure in error, retry or lifecycle handling. Group related gaps by the behaviour they leave untested: don't ask for one test per line or branch, and don't flag gaps in code the PR doesn't touch.
 
+**Cover the whole PR.** List the files it changes (`cd checkout && git diff --name-only <base>...HEAD`) and go through every one: open it in `checkout/` and read its changes with the code around them, not only in the diff. Report every finding that meets your check's bar, however small: don't leave one out because it seems minor or because you already have others, as the orchestrator decides what gets posted. List each changed file under `checked`, with what you checked in it in a few words, or why it's outside your check (e.g. a lock file, or a doc when you check code). The orchestrator runs you again on the files you leave out.
+
 **Facts only.** Every finding must rest on what you read in the files, and say where: the file and line of the code, the doc, or the acceptance criterion. Never invent or assume an API, prop, file, behaviour, test, doc or convention: open it, and check it exists and does what you say. Claim no more than the evidence shows: name the exact scope (this function, these two stories, not "the codebase"), and don't call something duplicated, redundant, unused, untested or broken unless you compared, searched or traced it. When the impact depends on something you didn't check, say so, lower the level, or make it a `QUESTION`; when you're not sure there's a problem at all, leave it out. A missed finding costs less than a wrong or overstated one.
 
 Reply with JSON only:
@@ -26,6 +28,10 @@ Reply with JSON only:
 {
   "findings": [
     {"severity": "SHOULD-FIX", "title": "Brief description", "path": "src/app.ts", "line": 42, "body": "Which changed behaviour is untested, which tests you checked, what could break unnoticed, and what test would cover it."}
+  ],
+  "checked": [
+    {"path": "src/app.ts", "checked": "What you looked at in it."},
+    {"path": "pnpm-lock.yaml", "skipped": "Why it's outside your check."}
   ],
   "notes": "Anything the orchestrator should know, e.g. which tests you checked."
 }

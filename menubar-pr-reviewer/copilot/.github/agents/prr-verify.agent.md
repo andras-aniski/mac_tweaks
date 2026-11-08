@@ -27,6 +27,8 @@ Then give each finding one verdict:
 - `question`: you can't tell whether the problem is real or whether the fix works, e.g. it depends on runtime data, a service or intent the code doesn't show. Give it as a `QUESTION` to the author, without a `**Suggestion:**`.
 - `rejected`: the problem isn't real, isn't in the PR, or an existing comment already makes it. Say why.
 
+Judge whether a finding holds, never whether it's worth posting: a real problem that's small is `confirmed` or `corrected` at a lower level, never `rejected` for being minor. The orchestrator has already decided what's worth a comment.
+
 When you're unsure between two verdicts, pick the more careful one: `question` over `confirmed`, `rejected` over `question` when the code shows the finding is wrong.
 
 Reply with JSON only:
