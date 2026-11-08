@@ -40,6 +40,7 @@ from AppKit import (
 from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject
 
 import copilot_review
+import flow
 from stats_view import FlippedView, screen_room
 
 WIDTH = 600
@@ -76,6 +77,11 @@ AUTOMATION = (
     ("review", "Review automatically", "PRs in To review, once the wait is over"),
     ("push", "Push comments automatically", "The comments of automatic reviews, once they're done"),
     ("approve", "Approve when there are no comments", "Finished reviews in To review that found nothing"),
+    ("explain", "Explain comments automatically",
+     "Finished reviews' comments without a current explanation, also after a re-check or an edit"),
+    ("recheck", "Re-check with Copilot automatically",
+     f"When Claude disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, on AI credits. With both on: until "
+     "they agree"),
 )
 
 

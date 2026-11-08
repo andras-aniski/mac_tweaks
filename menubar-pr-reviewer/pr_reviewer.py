@@ -106,7 +106,8 @@ from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject, NSRunLoop,
 from PyObjCTools import AppHelper
 
 DEFAULT_POLL_MINUTES = 15
-AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "push": False, "approve": False}
+AUTOMATION_DEFAULTS = {"wait_minutes": 30, "review": False, "push": False, "approve": False, "explain": False,
+                       "recheck": False}
 # what reviews and explanations run with
 REVIEW_DEFAULTS = {"copilot_effort": "medium", "copilot_context": "long_context",
                    "claude_model": "default", "claude_effort": "medium", "claude_context": "auto"}
@@ -2021,7 +2022,7 @@ def load_config():
     wait = automation["wait_minutes"]
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or wait < 0:
         automation["wait_minutes"] = AUTOMATION_DEFAULTS["wait_minutes"]
-    for name in ("review", "push", "approve"):
+    for name in ("review", "push", "approve", "explain", "recheck"):
         automation[name] = automation[name] is True
     config["automation"] = automation
     model = config.get("copilot_model")
@@ -2640,6 +2641,10 @@ class PRReviewerApp(rumps.App):
         if status in ("preparing", "running"):
             return "Reviewing…", ORANGE
         if status == "done":
+            at_work = PRReviewerApp._at_work(job)
+            if at_work:  # Claude or Copilot is settling a comment; the round shows once it isn't the first
+                kind, n = at_work
+                return ("Re-checking" if kind == "recheck" else "Explaining") + (f" ({n})…" if n > 1 else "…"), ORANGE
             if job["comments"]:
                 return "Ready to comment", GREEN
             if approving is None:
@@ -2648,6 +2653,18 @@ class PRReviewerApp(rumps.App):
         if status == "failed":
             return "Review failed", RED
         return "Review", None
+
+    @staticmethod
+    def _at_work(job):
+        """("recheck" or "explain", round) while Copilot re-checks or Claude explains a comment of the review, else
+        None. The round is that of the loop, see flow.state: the re-checks done on the comment, plus one. With
+        several at work, a re-check comes first, and the furthest round."""
+        steps = job.get("steps", {})
+        for kind, entries in (("recheck", job.get("rechecks", {})), ("explain", job.get("explains", {}))):
+            busy = [cid for cid, e in entries.items() if e["status"] in ("preparing", "running")]
+            if busy:
+                return kind, max(sum(1 for s in steps.get(cid, []) if s["who"] == "copilot") for cid in busy) + 1
+        return None
 
     def _auto_detail(self, key, pr, now):
         """When a PR without a review gets an automatic one."""
@@ -2873,15 +2890,48 @@ class PRReviewerApp(rumps.App):
                     self._start_review(key, auto=True)
                     break
         for key, job in list(jobs.items()):
+            if job["status"] != "done":
+                continue
+            self._auto_settle(key)  # e.g. after the grace period, or Claude's and Copilot's steps it missed
             pr = self._tracked().get(key)
-            if job["status"] != "done" or key in self.auto_busy or job.get("auto_failed") or pr is None:
+            if key in self.auto_busy or job.get("auto_failed") or pr is None:
                 continue
             if new_commits(pr, job):
                 continue  # new commits since the review started: leave it to me
             if job["comments"] and automation["push"] and job.get("auto"):
-                self._auto_act(key, "push")
+                if not self._at_work(job):  # Claude and Copilot settle the comments first
+                    self._auto_act(key, "push")
             elif not job["comments"] and automation["approve"] and key in to_review and not self._mine(pr):
                 self._auto_act(key, "approve")
+
+    def _auto_settle(self, key):
+        """With Explain automatically or Re-check automatically on, take the next step of the loop on each comment of
+        a finished review that's waiting for it: Claude explains a comment that has no current explanation, Copilot
+        re-checks one Claude disagrees with. Not a failed one again. Called when a review, an explanation or a
+        re-check ends, on an edit, when the setting is switched on, and every _automate(), which waits out the grace
+        period after the app starts: a step that just ended goes on right away, the backlog waits."""
+        automation = self.config["automation"]
+        if not (automation["explain"] or automation["recheck"]):
+            return
+        job = self.state["reviews"].get(key)
+        if not job or job["status"] != "done" or key in self.auto_busy:
+            return
+        window = self.windows.get(key)
+        try:  # the open window leaves out the comments already on the PR
+            comments = window.comments if window else copilot_review.read_result(review_dir(key))["comments"]
+        except Exception:
+            return  # opening the review says what's wrong
+        started = False
+        for c in list(comments):
+            step = flow.auto_step(flow.state(self.explanation(key, job["session"], c), edited=bool(c.get("edited"))),
+                                  automation["explain"], automation["recheck"])
+            if step == "explain":
+                self.explain(key, job["session"], c)
+                started = True
+            elif step == "recheck" and self.recheck(key, job["session"], c) is None:  # not over budget
+                started = True
+        if started:
+            self._explanation_changed(key)
 
     def _auto_act(self, key, action):
         """Push a finished automatic review's comments, or approve a PR whose review found nothing."""
@@ -2961,6 +3011,7 @@ class PRReviewerApp(rumps.App):
             self._log_review(key, job)
             self._save_state()
             threading.Thread(target=copilot_review.remove_checkout, args=(workdir,), daemon=True).start()
+            self._auto_settle(key)
             self._render()
 
     def _drop_review(self, key):
@@ -3194,6 +3245,7 @@ class PRReviewerApp(rumps.App):
         self.explain_procs[(key, cid)] = proc
         self._save_state()
         self._explanation_changed(key)
+        self._render()  # the row's button says Explaining…
 
     def _explain_failed(self, key, session, cid, error):
         entry = self._explain_entry(key, session, cid)
@@ -3202,6 +3254,7 @@ class PRReviewerApp(rumps.App):
         entry.update(status="failed", error=error, finished=time.time())
         self._save_state()
         self._explanation_changed(key)
+        self._render()
 
     def stop_explain(self, key, session, comment):
         cid = str(comment["id"])
@@ -3214,9 +3267,11 @@ class PRReviewerApp(rumps.App):
         self._save_state()
         threading.Thread(target=claude_explain.release_checkout, args=(review_dir(key),), daemon=True).start()
         self._explanation_changed(key)
+        self._render()
 
     def _check_explains(self):
         """Pick up the explanations whose Claude has exited, including ones started before an app restart."""
+        ended = set()
         for key, job in list(self.state["reviews"].items()):
             for cid, entry in job.get("explains", {}).items():
                 if entry["status"] != "running":
@@ -3239,6 +3294,11 @@ class PRReviewerApp(rumps.App):
                 self._save_state()
                 threading.Thread(target=claude_explain.release_checkout, args=(workdir,), daemon=True).start()
                 self._explanation_changed(key)
+                ended.add(key)
+        for key in ended:  # not in the loop: the next step adds to the entries it goes through
+            self._auto_settle(key)
+        if ended:
+            self._render()
 
     def _explanation_changed(self, key):
         window = self.windows.get(key)
@@ -3356,6 +3416,7 @@ class PRReviewerApp(rumps.App):
         self.recheck_procs[(key, cid)] = proc
         self._save_state()
         self._explanation_changed(key)
+        self._render()  # the row's button says Re-checking…
 
     def _recheck_failed(self, key, session, cid, error):
         entry = self._recheck_entry(key, session, cid)
@@ -3364,9 +3425,11 @@ class PRReviewerApp(rumps.App):
         entry.update(status="failed", error=error, finished=time.time())
         self._save_state()
         self._explanation_changed(key)
+        self._render()
 
     def _check_rechecks(self):
         """Pick up the re-checks whose Copilot has exited: log their credits, and apply their verdict."""
+        ended = set()
         for key, job in list(self.state["reviews"].items()):
             for cid, entry in job.get("rechecks", {}).items():
                 if entry["status"] != "running":
@@ -3401,7 +3464,11 @@ class PRReviewerApp(rumps.App):
                 self._save_state()
                 threading.Thread(target=claude_explain.release_checkout, args=(workdir,), daemon=True).start()
                 self._explanation_changed(key)
-                self._render()
+                ended.add(key)
+        for key in ended:  # not in the loop: the next step adds to the entries it goes through
+            self._auto_settle(key)
+        if ended:
+            self._render()
 
     @staticmethod
     def _add_step(job, cid, step, edits_since=None):
@@ -3478,6 +3545,7 @@ class PRReviewerApp(rumps.App):
                     done[-1].update(hash=current, at=time.time())
                 else:
                     self._add_step(job, str(c["id"]), {"who": "you", "hash": current})
+        self._auto_settle(key)  # Claude explains the new text
         self._save_state()
         self._render()
 
@@ -3909,6 +3977,9 @@ class PRReviewerApp(rumps.App):
         if name == "review" and on:
             automation["since"] = time.time()  # not the backlog: only PRs still waiting, or active from now on
         self._save_config()
+        if name in ("explain", "recheck") and on:
+            for key in list(self.state["reviews"]):  # the finished reviews waiting for me too
+                self._auto_settle(key)
         self._render()
 
     def set_poll(self, text):

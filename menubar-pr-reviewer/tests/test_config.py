@@ -19,7 +19,8 @@ def test_defaults_for_missing_and_bad_values(config_path):
     config = m.load_config()
     assert "monthly_budget" not in config
     assert config["poll_minutes"] == 15
-    assert config["automation"] == {"wait_minutes": 30, "review": False, "push": False, "approve": True}
+    assert config["automation"] == {"wait_minutes": 30, "review": False, "push": False, "approve": True,
+                                    "explain": False, "recheck": False}
     assert config["allow"] == [] and config["block"] == []
 
 

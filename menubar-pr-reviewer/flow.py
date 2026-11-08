@@ -12,6 +12,7 @@ CLAUDE = {"correct": ("Claude agrees", "green"), "partly": ("Claude: partly corr
 COPILOT = {"kept": ("Copilot kept it", "plain"), "corrected": ("Copilot corrected it", "plain"),
            "dropped": ("Copilot dropped it", "red"), "gone": ("Copilot: the comment was gone", "gray")}
 LONG = 8  # steps shown in full; a longer trail keeps the first and the latest ones
+AUTO_ROUNDS = 5  # re-checks the automatic loop runs on a comment; after that it's your turn
 
 
 def steps(info):
@@ -54,21 +55,23 @@ def state(info, gone=False, past=False, edited=False):
     """Where the comment is now: {"kind": busy (Claude or Copilot is at work), you (your turn), done, or None (a
     past review left unsettled), "text": what its trail says, "why": a sentence for the pane, on what's going on
     and what to do, "action": explain or recheck when it's your turn, "title": the title of the button or link that
-    takes it, "round": the re-check it would be, from 1}."""
+    takes it, "round": the re-check it would be, from 1, "auto": whether the automatic loop may take the step: not
+    to retry a failure, nor after an explanation without a verdict}."""
     done = steps(info)
     rounds = sum(1 for s in done if s["who"] == "copilot")
     last = done[-1] if done else None
     recheck = info.get("recheck") or {}
     status, verdict = info.get("status"), info.get("verdict")
 
-    def you(text, action, why, title=None):
+    def you(text, action, why, title=None, auto=True):
         title = title or ("Re-check with Copilot" + (f" (round {rounds + 1})" if rounds else "")
                           if action == "recheck" else "Explain again")
         return {"kind": YOU, "text": text, "why": f"{why} Click {title}.", "action": action, "title": title,
-                "round": rounds + 1}
+                "round": rounds + 1, "auto": auto}
 
     def other(kind, text, why=""):
-        return {"kind": kind, "text": text, "why": why, "action": None, "title": None, "round": rounds + 1}
+        return {"kind": kind, "text": text, "why": why, "action": None, "title": None, "round": rounds + 1,
+                "auto": False}
 
     if recheck.get("status") in ("preparing", "running"):
         return other(BUSY, "Copilot re-checking…", "Copilot is checking Claude's concerns against the code. Wait for "
@@ -92,19 +95,29 @@ def state(info, gone=False, past=False, edited=False):
     if status is None:
         return you("not explained yet", "explain", "Claude hasn't explained this comment yet.", "Explain")
     if status == "failed":
-        return you("the explanation failed", "explain", "The explanation failed: try it again.")
+        return you("the explanation failed", "explain", "The explanation failed: try it again.", auto=False)
     if info.get("stale"):
         if last and last["who"] == "copilot" and last.get("outcome") == "corrected":
             return you("", "explain", "Copilot corrected the comment: have Claude check the new text.")
         return you("edited since the explanation", "explain", "You edited the comment after Claude explained it.")
     if not verdict:
-        return you("no verdict", "explain", "Claude's explanation ends without a verdict.")
+        return you("no verdict", "explain", "Claude's explanation ends without a verdict.", auto=False)
     # after the checks above: a re-check needs an explanation of the comment as it is now
     if recheck.get("status") == "failed" and (recheck.get("finished") or 0) >= (info.get("finished") or 0):
-        return you("the re-check failed", "recheck", "Copilot's re-check failed: try it again.")
+        return you("the re-check failed", "recheck", "Copilot's re-check failed: try it again.", auto=False)
     if last and last["who"] == "copilot" and last.get("outcome") == "kept":
         return you("", "explain", "Copilot kept the comment: have Claude answer its reason.")
     return you("", "recheck", "Claude disagrees with the comment: have Copilot check Claude's concerns.")
+
+
+def auto_step(st, explain=False, recheck=False):
+    """The step the automatic loop takes from state st, with Explain automatically and Re-check automatically on or
+    off: "explain", "recheck" or None. Re-checks stop after AUTO_ROUNDS."""
+    if st["kind"] != YOU or not st["auto"]:
+        return None
+    if st["action"] == "explain":
+        return "explain" if explain else None
+    return "recheck" if recheck and st["round"] <= AUTO_ROUNDS else None
 
 
 def counts(states):
