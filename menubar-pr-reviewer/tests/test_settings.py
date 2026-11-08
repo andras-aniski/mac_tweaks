@@ -58,16 +58,13 @@ def test_author_lists(app):
     assert m.load_config()["block"] == ["renovate[bot]", "dependabot"]
 
 
-def test_one_author_list_at_a_time(app):
-    app.set_authors("allow", "alice")
-    assert "Only PRs by" in app.set_authors("block", "renovate")
-    assert m.load_config()["block"] == []
-    assert app.set_authors("allow", "") is None and app.set_authors("block", "renovate") is None
-
-    app.config.update(allow=["alice"], block=["renovate"])  # both, from a hand edit: clearing one still works
-    assert app.set_authors("allow", "bob")
-    assert app.set_authors("allow", "") is None
-    assert m.load_config()["allow"] == []
+def test_both_lists_keep_their_logins_and_the_filter_picks_one(app):
+    assert app.set_authors("allow", "alice") is None and app.set_authors("block", "renovate") is None
+    assert m.load_config()["author_filter"] == "none"  # editing a list doesn't put it in use
+    app.set_author_filter("block")
+    config = m.load_config()
+    assert config["author_filter"] == "block"
+    assert config["allow"] == ["alice"] and config["block"] == ["renovate"]
 
 
 def test_automation_switches(app, monkeypatch):

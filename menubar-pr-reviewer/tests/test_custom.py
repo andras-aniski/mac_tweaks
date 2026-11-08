@@ -49,7 +49,7 @@ def test_the_key_is_spelled_as_github_does(app, started):
 
 @pytest.mark.parametrize("pr", [{"author": "me"}, {"author": "bob"}], ids=["my own", "author filtered out"])
 def test_prs_the_menu_leaves_out(app, started, pr):
-    app.config["block"] = ["bob"]
+    app.config.update(block=["bob"], author_filter="block")
     load(app, make_pr(1, **pr))
     app._got_pr(key(1), make_pr(1, **pr), None)
     assert groups(app)["to review"] == [1]

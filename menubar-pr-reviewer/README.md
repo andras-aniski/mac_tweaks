@@ -12,7 +12,7 @@ Watches GitHub repos for pull requests to review, from the macOS menu bar (built
 
 - **Tracked repos**: add a repo by pasting its URL into **Settings…**, remove it there too. **Settings…** lists each one with its open PRs. A repo that can't be read (e.g. not found, or no access) also shows in the menu, with the error; click it to open it on GitHub.
 - **New PR alerts**: a notification when a new PR to review shows up in a tracked repo, once per PR. Checked every 15 minutes by default; change it in **Settings…**.
-- **Author filters**: review only certain authors' PRs, or skip some (e.g. bots). In **Settings…**: **Only PRs by** or **Skip PRs by**, one at a time: while one has logins, the other is greyed out. PRs you've already reviewed stay in view whoever wrote them.
+- **Author filters**: review only certain authors' PRs, or skip some (e.g. bots). In **Settings…**, pick the list in use under **Author filter**: **None** (everyone's PRs), **Allow list** (only PRs by the logins under **Only PRs by**) or **Block list** (skip the ones under **Skip PRs by**). Both lists keep their logins when you switch, so you can flip between them. Or run `pr_reviewer.py filter block`. PRs you've already reviewed stay in view whoever wrote them.
 - **Ignore**: hides a PR you won't review. Click **Ignore** on its row; undo it from the **Ignored** submenu.
 - **Copilot review**: Copilot checks the PR in the background for acceptance criteria, alignment with the repo's docs, technical correctness, test coverage, needless complexity, and the conventions the repo already follows in that area. Click **Review** on its row; the button shows how it's going. When it's done, a banner shows in the top-right corner: click it to open the comments, or after a failure, to retry. It goes away after 8 seconds (not while the mouse is on it) and isn't kept in Notification Center.
 - **Review any PR**: **Review a PR…** in the menu reviews a PR the menu doesn't offer, e.g. in a repo you don't track, a draft, your own, or one the author filters leave out. Paste its URL (it's filled in when the clipboard holds one). It's listed in To review with a **Remove** button, and stays until it's merged or closed, or you remove it.
@@ -99,8 +99,9 @@ The menu bar count is the number of PRs in To review and To approve.
 
 - **Repositories**: the tracked repos, with their open PRs, or the error when one can't be read. Paste a repo URL (any github.com page in the repo works) or `owner/repo` and press **Track**; when the clipboard holds a repo you don't track yet, the window opens with it filled in. **Admins…** sets the repo's tech lead and architects (see [Copilot reviews](#copilot-reviews)); the row counts them. **Remove** stops tracking a repo (it asks first: its Copilot reviews are deleted).
 - **Check for PRs every**: how often the tracked repos are checked, in minutes; 15 by default.
-- **Only PRs by**: when the list isn't empty, only PRs by these authors show up in To review. Can't be used together with **Skip PRs by**: while one list has logins, the other is greyed out.
-- **Skip PRs by**: PRs by these authors never show up in To review.
+- **Author filter**: which of the two lists below applies: **None** (everyone's PRs), **Allow list** or **Block list**. The one not in use is greyed out but stays editable, and keeps its logins. Editing a list doesn't put it in use. A config from before this choice starts with the list that had logins.
+- **Only PRs by**: with **Allow list**, only PRs by these authors show up in To review; when it's empty, everyone's do.
+- **Skip PRs by**: with **Block list**, PRs by these authors never show up in To review.
 - **Monthly AI credit budget**: AI credits Copilot reviews may use per calendar month; empty for no limit. The line under it shows how much this month used: finished reviews, plus what running ones have spent so far. Once the budget is used up, the **Review** button reads **Over budget** (click it to see why, or to change the budget), and **Retry** on a failed review is blocked too. Reviews that already ran can still be pushed and approved. The budget only keeps reviews from starting: a review that started runs to its end, as one cut off midway would leave nothing to show for the credits it used. So the month can go over the budget by up to one review.
 - **Review model**: the model new reviews run on: **Copilot default** (the model set in Copilot CLI, shown in brackets), **Auto** (Copilot picks), or one of the models Copilot CLI offers. Running reviews keep theirs.
 - **Thinking effort**: the reasoning effort reviews run with (`--reasoning-effort`), from None to Max; Medium by default.
@@ -304,6 +305,7 @@ Edits the config, also while the app is running:
 .venv/bin/python pr_reviewer.py remove owner/repo other/repo
 .venv/bin/python pr_reviewer.py allow alice bob                    # without logins: show the list
 .venv/bin/python pr_reviewer.py block --remove renovate
+.venv/bin/python pr_reviewer.py filter block
 .venv/bin/python pr_reviewer.py admins owner/repo alice bob
 .venv/bin/python pr_reviewer.py budget 500                         # without a number: show it; --off: no limit
 .venv/bin/python pr_reviewer.py list

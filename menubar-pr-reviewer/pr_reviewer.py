@@ -1847,19 +1847,26 @@ def same_login(login):
     return login.lower().removesuffix("[bot]")
 
 
-AUTHOR_LISTS = {"allow": "Only PRs by", "block": "Skip PRs by"}  # one or the other, not both
+AUTHOR_LISTS = {"allow": "Only PRs by", "block": "Skip PRs by"}
+AUTHOR_FILTERS = ["none", "allow", "block"]  # which list is in use: picked in Settings; both keep their logins
 
 
-def other_list(name):
-    return "block" if name == "allow" else "allow"
+def author_filter(config):
+    """The list in use. A config from before the choice uses the one with logins, as the app did then."""
+    if config.get("author_filter") in AUTHOR_FILTERS:
+        return config["author_filter"]
+    return "allow" if config.get("allow") else "block" if config.get("block") else "none"
 
 
 def author_ok(author, config):
-    """The allow list applies only when it isn't empty; the block list always. A config edited by hand can have
-    both."""
-    allow = {same_login(a) for a in config["allow"]}
-    block = {same_login(a) for a in config["block"]}
-    return (not allow or same_login(author) in allow) and same_login(author) not in block
+    """Whether the list in use lets the author's PRs into To review. An empty allow list lets everyone's in."""
+    mode, login = author_filter(config), same_login(author)
+    if mode == "allow":
+        allow = {same_login(a) for a in config["allow"]}
+        return not allow or login in allow
+    if mode == "block":
+        return login not in {same_login(a) for a in config["block"]}
+    return True
 
 
 def find_repo(repos, key):
@@ -2012,6 +2019,7 @@ def load_config():
         logins = config.setdefault(name, [])
         if not (isinstance(logins, list) and all(isinstance(a, str) for a in logins)):
             raise ValueError(f'"{name}" must be a list of GitHub logins')
+    config["author_filter"] = author_filter(config)
     budget = config.get("monthly_budget")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
         del config["monthly_budget"]  # AI credits per calendar month; no limit without it
@@ -4087,12 +4095,16 @@ class PRReviewerApp(rumps.App):
         return None
 
     def set_authors(self, name, text):
-        """Returns an error message, or None. Only one of the lists can have logins: clearing one always works."""
+        """Returns an error message, or None. Either list can be edited, also while the other is in use."""
         self._check_config()
-        logins = parse_logins(text)
-        if logins and self.config[other_list(name)]:
-            return f"Use one list or the other: clear {AUTHOR_LISTS[other_list(name)]} first."
-        self.config[name] = logins
+        self.config[name] = parse_logins(text)
+        self._save_config()
+        self._render()
+
+    def set_author_filter(self, mode):
+        """mode: one of AUTHOR_FILTERS, the list in use."""
+        self._check_config()
+        self.config["author_filter"] = mode
         self._save_config()
         self._render()
 
@@ -4121,10 +4133,18 @@ def cli(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     remove.add_argument("repo", nargs="+", metavar="REPO", help="repo URL or owner/repo")
+    author_filter_cmd = commands.add_parser(
+        "filter", help="show or pick the author list in use",
+        description="Which author list applies to To review: none (everyone's PRs), allow or block. Both lists keep "
+        "their logins when you switch. Without a choice: show the one in use.",
+        epilog="examples:\n  pr_reviewer filter\n  pr_reviewer filter block\n  pr_reviewer filter none",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    author_filter_cmd.add_argument("mode", nargs="?", choices=AUTHOR_FILTERS)
     for name, what in (
-        ("allow", "Only PRs by these authors show up in To review. When the list is empty, everyone's do. "
-                  "Can't be used together with the block list."),
-        ("block", "PRs by these authors never show up in To review. Can't be used together with the allow list."),
+        ("allow", "With the allow filter, only PRs by these authors show up in To review. When the list is empty, "
+                  "everyone's do."),
+        ("block", "With the block filter, PRs by these authors never show up in To review."),
     ):
         sub = commands.add_parser(
             name, help=f"show or edit the {name} list of authors",
@@ -4218,8 +4238,16 @@ def cli(argv):
     if args.command == "list":
         for r in repos:
             print(repo_key(r) + (f'  admins: {", ".join(r["admins"])}' if r.get("admins") else ""))
+        print(f'filter: {config["author_filter"]}')
         print(f'allow: {", ".join(config["allow"]) or "(everyone)"}')
         print(f'block: {", ".join(config["block"]) or "(nobody)"}')
+        return
+
+    if args.command == "filter":
+        if args.mode and args.mode != config["author_filter"]:
+            config["author_filter"] = args.mode
+            save_config(config)
+        print(config["author_filter"])
         return
 
     if args.command in ("allow", "block"):
@@ -4228,9 +4256,6 @@ def cli(argv):
         if args.remove:
             config[args.command] = remove_logins(logins, changes)
         else:
-            if changes and config[other_list(args.command)]:
-                sys.exit(f"Use one list or the other: clear the {other_list(args.command)} list first "
-                         f"(pr_reviewer {other_list(args.command)} --remove ...)")
             config[args.command] = add_logins(logins, changes)
         if changes:
             save_config(config)

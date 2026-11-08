@@ -44,16 +44,32 @@ def test_a_reviewed_pr_ignores_the_ignore_list(app):
 
 
 def test_author_lists(app):
-    app.config.update(allow=["Ann", "bob"], block=["bob", "renovate[bot]"])
+    app.config.update(allow=["Ann", "bob"], block=["bob", "renovate[bot]"], author_filter="allow")
     load(app, make_pr(1, author="ann"), make_pr(2, author="bob"), make_pr(3, author="carol"),
          make_pr(4, author="bob", review="COMMENTED", threads=(0, 1)))
-    assert groups(app)["to review"] == [1]  # carol isn't allowed, bob is blocked
+    assert groups(app)["to review"] == [1, 2]  # only the allow list applies: carol isn't on it
     assert groups(app)["reviewed"] == [4]  # the lists don't apply to PRs I reviewed
+    app.config["author_filter"] = "block"
+    assert groups(app)["to review"] == [1, 3]  # bob is blocked
+    app.config["author_filter"] = "none"
+    assert groups(app)["to review"] == [1, 2, 3]  # the lists are kept, and unused
 
 
 def test_bot_logins_match_with_or_without_the_suffix():
-    assert m.author_ok("renovate", {"allow": [], "block": ["renovate[bot]"]}) is False
-    assert m.author_ok("dependabot[bot]", {"allow": ["dependabot"], "block": []}) is True
+    assert m.author_ok("renovate", {"allow": [], "block": ["renovate[bot]"], "author_filter": "block"}) is False
+    assert m.author_ok("dependabot[bot]", {"allow": ["dependabot"], "block": [], "author_filter": "allow"}) is True
+
+
+def test_an_empty_allow_list_lets_everyone_in():
+    assert m.author_ok("ann", {"allow": [], "block": [], "author_filter": "allow"}) is True
+
+
+def test_a_config_from_before_the_choice_uses_the_list_with_logins():
+    assert m.author_filter({"allow": [], "block": ["bob"]}) == "block"
+    assert m.author_filter({"allow": ["ann"], "block": []}) == "allow"
+    assert m.author_filter({"allow": [], "block": []}) == "none"
+    assert m.author_filter({"allow": ["ann"], "block": [], "author_filter": "none"}) == "none"
+    assert m.author_filter({"allow": ["ann"], "block": [], "author_filter": "nonsense"}) == "allow"
 
 
 def test_to_review_order(app):

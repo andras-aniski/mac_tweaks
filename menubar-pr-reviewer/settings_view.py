@@ -65,6 +65,8 @@ OPTIONS = (  # config key, label, [(value, title)]: the pop-ups under Review mod
                                            ("max", "Max")]),
     ("copilot_context", "Context window", [("default", "Standard"), ("long_context", "Long context")]),
 )
+AUTHOR_FILTERS = [("none", "None: everyone's PRs"), ("allow", "Allow list: only PRs by"),
+                  ("block", "Block list: skip PRs by")]  # the pop-up above the two lists
 CLAUDE_OPTIONS = (  # the same, under Explanations
     ("claude_model", "Claude model", [("default", "Claude Code default"), ("fable", "Fable"), ("opus", "Opus"),
                                       ("sonnet", "Sonnet"), ("haiku", "Haiku")]),
@@ -139,7 +141,7 @@ def _height(label, width):
 class SettingsWindow:
     def __init__(self, actions):
         """actions: the app. It has track_repo(text) and set_poll / set_wait / set_budget(text), which return an
-        error message or None, set_authors(name, text), set_admins(key, text), remove_repo(key),
+        error message or None, set_authors(name, text), set_author_filter(mode), set_admins(key, text), remove_repo(key),
         set_automation(name, on), set_model(model or None), set_review_option(key, value), set_agent(name, on),
         which returns an error message or None, set_agent_color(name, rgb), set_claude_account(folder or None) and
         show_prompt(_)."""
@@ -202,6 +204,13 @@ class SettingsWindow:
                 self.view.addSubview_(view)
             self.fields[name] = {"label": label, "field": field, "hint": hint, "width": width,
                                  "unit": parts[3] if unit else None}
+        self.filter_label = _label("Author filter:")
+        self.filter_label.setAlignment_(NSTextAlignmentRight)
+        self.filter_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 220, 25), False)
+        self.filter_popup.addItemsWithTitles_([title for _, title in AUTHOR_FILTERS])
+        self._on(self.filter_popup, self._pick_filter)
+        self.view.addSubview_(self.filter_label)
+        self.view.addSubview_(self.filter_popup)
         self.model_label = _label("Review model:")
         self.model_label.setAlignment_(NSTextAlignmentRight)
         self.model_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, MODEL_W, 25), False)
@@ -351,7 +360,12 @@ class SettingsWindow:
         y += 10
 
         heading("Pull requests")
-        for name in ("poll", "allow", "block"):
+        field("poll")
+        place(self.filter_label, MARGIN, LABEL_W, 17)
+        self.filter_label.setFrameOrigin_(NSMakePoint(MARGIN, y + 4))
+        place(self.filter_popup, CONTROL_X - 3, 220, 25)  # the pop-up's bezel is inset: line it up with the fields
+        y += 34
+        for name in ("allow", "block"):
             field(name)
         heading("Copilot reviews")
         field("budget")
@@ -457,16 +471,15 @@ class SettingsWindow:
                       + [(". Once the budget is used up, no new review starts. Empty: no limit.", None)],
             "wait": "After the PR is marked ready, pushed to, or replied to in your threads.",
         }
-        # one author list or the other: the empty one is off while the other has logins
-        for name, other, label in (("allow", "block", "Skip PRs by"), ("block", "allow", "Only PRs by")):
-            if config[name] and config[other]:
-                hints[name] = "Both lists have logins: clear one of them."
-            elif config[other]:
-                hints[name] = f"Off while {label} has logins: use one list or the other."
-            enabled = not config[other] or bool(config[name])
-            self.fields[name]["field"].setEnabled_(enabled)
+        # the list not in use stays editable, greyed, and keeps its logins for when it's picked
+        mode = config["author_filter"]
+        self.filter_popup.selectItemAtIndex_([value for value, _ in AUTHOR_FILTERS].index(mode))
+        for name in ("allow", "block"):
+            if name != mode:
+                title = dict(AUTHOR_FILTERS)[name].split(":")[0]
+                hints[name] = f"Not in use: pick {title} under Author filter to use it."
             self.fields[name]["label"].setTextColor_(
-                NSColor.labelColor() if enabled else NSColor.disabledControlTextColor())
+                NSColor.labelColor() if name == mode else NSColor.disabledControlTextColor())
         for name, f in self.fields.items():
             if name not in self.dirty and f["field"].stringValue() != values[name]:
                 f["field"].setStringValue_(values[name])
@@ -593,6 +606,10 @@ class SettingsWindow:
         alert.window().setInitialFirstResponder_(field)
         if alert.runModal() == NSAlertFirstButtonReturn:
             self.actions.set_admins(key, field.stringValue())
+
+    def _pick_filter(self):
+        self.actions.set_author_filter(AUTHOR_FILTERS[self.filter_popup.indexOfSelectedItem()][0])
+        self._refresh()
 
     def _pick_option(self, key):
         _, popup, values = self.options[key]

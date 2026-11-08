@@ -79,13 +79,14 @@ def test_cli(config_path, capsys):
     assert cli(capsys, "add", "acme/web") == "Already tracking acme/web"
     assert cli(capsys, "allow", "alice", "@Bob,carol") == "alice, Bob, carol"
     assert cli(capsys, "allow", "--remove", "bob") == "alice, carol"
-    with pytest.raises(SystemExit, match="one list or the other"):
-        m.cli(["block", "renovate[bot]"])
+    assert cli(capsys, "block", "renovate[bot]") == "renovate[bot]"  # both lists can have logins
+    assert cli(capsys, "filter") == "none"  # editing a list doesn't put it in use
+    assert cli(capsys, "filter", "block") == "block"
     assert cli(capsys, "allow", "--remove", "alice", "carol") == "(everyone)"
-    assert cli(capsys, "block", "renovate[bot]") == "renovate[bot]"
     assert cli(capsys, "budget", "250") == "250 AIC a month, 0.0 used"
     assert cli(capsys, "budget", "--off") == "No limit, 0.0 AIC used this month"
-    assert cli(capsys, "list").splitlines() == ["acme/web", "allow: (everyone)", "block: renovate[bot]"]
+    assert cli(capsys, "list").splitlines() == ["acme/web", "filter: block", "allow: (everyone)",
+                                                     "block: renovate[bot]"]
     assert cli(capsys, "admins", "Acme/Web", "alice", "@Bob") == "alice, Bob"
     assert cli(capsys, "admins", "acme/web", "bob") == "alice, Bob"
     assert cli(capsys, "list").splitlines()[0] == "acme/web  admins: alice, Bob"
