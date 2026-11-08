@@ -58,7 +58,7 @@ Steps:
 }
 ```
 
-- `tickets` is `prr-acceptance`'s `tickets` list as it gave it: the Jira tickets the PR names, and whether they could be opened. An empty list when it names none or `prr-acceptance` didn't run.
+- `tickets` is `prr-acceptance`'s `tickets` list as it gave it: the Jira tickets the PR names, whether they could be opened, and `skipped` on the ones left unopened as background. An empty list when it names none or `prr-acceptance` didn't run.
 
 - **Facts rule.** Every comment rests on what was read in the files, and says where (file and line, doc, acceptance criterion). Nothing is invented or assumed: no API, prop, file, behaviour, test, doc or convention that wasn't opened and checked. Nothing is overstated: the scope, the impact and the level are what the evidence shows, not more. Words like "duplicates", "redundant", "unused", "untested", "always" or "breaks" need the comparison, search or trace behind them. When you merge findings or reword them, don't add claims the subagents didn't check. A missed comment costs less than a wrong or overstated one.
 - **Confidence rule.** Only state a problem, or suggest a fix, when you're confident: you checked it in the code or the docs, and the fix follows from what you found.

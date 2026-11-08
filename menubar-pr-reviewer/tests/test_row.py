@@ -60,14 +60,14 @@ def test_a_wider_menu_gives_the_text_more_room():
     assert view.frame().size.height < before
 
 
-def test_status_that_fits_stays_on_the_line():
+def test_a_short_status_still_gets_its_own_line():
     view = row(buttons=("Review",))
     view.fill("#1 Small fix", "acme/web · ann", [(" · 1/2 resolved", None)], m.ORANGE)
-    assert view.detail_label.stringValue() == "acme/web · ann · 1/2\u00a0resolved"
-    assert view.frame().size.height == m.ROW_HEIGHT
+    assert view.detail_label.stringValue() == "acme/web · ann\n1/2\u00a0resolved"
+    assert view.frame().size.height > m.ROW_HEIGHT
 
 
-def test_status_that_does_not_fit_gets_its_own_line():
+def test_a_long_status_gets_its_own_line():
     view = row()
     view.fill("#1 Small fix", WHO, STATUS, m.ORANGE)
     who, status = view.detail_label.stringValue().split("\n")
@@ -76,11 +76,11 @@ def test_status_that_does_not_fit_gets_its_own_line():
     assert view.frame().size.height > m.ROW_HEIGHT
 
 
-def test_status_goes_back_on_the_line_when_there_is_room():
+def test_the_status_keeps_its_own_line_in_a_wider_menu():
     view = row()
     view.fill("#1 Small fix", WHO, STATUS, m.ORANGE)
     view.setFrameSize_(m.NSMakeSize(2 * m.ROW_WIDTH, view.frame().size.height))
-    assert "\n" not in view.detail_label.stringValue()
+    assert "\n" in view.detail_label.stringValue()
 
 
 def test_hovering_keeps_the_status_on_its_own_line():

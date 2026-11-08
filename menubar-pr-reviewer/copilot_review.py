@@ -233,7 +233,8 @@ def _normalize(text):
 def already_on_pr(comment, existing):
     """True if an existing comment says (nearly) the same at the same place. Copilot already drops the ones that
     say it in other words; this catches the ones posted since the review, e.g. by an earlier push."""
-    texts = {_normalize(comment["body"]), _normalize(comment_text(comment)), _normalize(comment_text(comment, True))}
+    texts = {_normalize(comment["body"])} | {_normalize(comment_text(comment, location, domain))  # domain: as posted
+                                             for location in (False, True) for domain in (True, False)}  # before it
     for e in existing:
         if comment["path"] and e["path"] not in (None, comment["path"]):
             continue
@@ -500,7 +501,7 @@ SIGN_IN = "Atlassian needs you to sign in again"
 def note_access(workdir, result, server=None):
     """Put the reason I can fix in place of Copilot's for each ticket it couldn't open: Atlassian wanted a sign-in,
     didn't connect, or isn't set up. Returns whether it changed anything."""
-    unread = [t for t in result["tickets"] if not t["read"]]
+    unread = unread_tickets(result)
     if not unread:
         return False
     server = server or atlassian_server()
@@ -519,16 +520,23 @@ def note_access(workdir, result, server=None):
 
 
 def unread_tickets(result):
-    """The tickets the review couldn't open, [{"key", "read", "reason"}]."""
-    return [t for t in result.get("tickets") or [] if not t["read"]]
+    """The tickets the review couldn't open, [{"key", "read", "skipped", "reason"}]."""
+    return [t for t in result.get("tickets") or [] if not t["read"] and not t.get("skipped")]
+
+
+def skipped_tickets(result):
+    """The tickets the review left unopened on purpose, e.g. a parent the PR names only as background."""
+    return [t for t in result.get("tickets") or [] if not t["read"] and t.get("skipped")]
 
 
 def tickets(value):
-    """result.json's "tickets", each {"key", "read", "reason"}; entries without a ticket key are dropped."""
+    """result.json's "tickets", each {"key", "read", "skipped", "reason"}; entries without a ticket key are dropped.
+    skipped: not opened on purpose, as the PR names it only as background, rather than for want of access."""
     found = []
     for t in value if isinstance(value, list) else []:
         if isinstance(t, dict) and isinstance(t.get("key"), str) and TICKET_KEY.fullmatch(t["key"].strip()):
-            found.append({"key": t["key"].strip(), "read": t.get("read") is True,
+            read = t.get("read") is True
+            found.append({"key": t["key"].strip(), "read": read, "skipped": not read and t.get("skipped") is True,
                           "reason": str(t.get("reason") or "").strip()})
     return found
 
@@ -632,12 +640,13 @@ def read_result(workdir):
     """Copilot's comments: {"summary": str, "summary_edited": bool,
     "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
                   "verification"}],
-    "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "reason"}]}; raises if missing.
+    "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "skipped", "reason"}]}; raises if missing.
     id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
     CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
     rejected: the findings the verifier turned down, with why.
-    tickets: the Jira tickets the PR names, whether Copilot could open them, and if not, why."""
+    tickets: the Jira tickets the PR names, whether Copilot opened them, and if not, whether it chose not to, and
+    why."""
     if not os.path.isdir(workdir):
         raise RuntimeError(f"The review's files are gone: {workdir}")
     try:
@@ -722,10 +731,13 @@ def severity(value):
     return SEVERITY_ALIASES.get(text, "CONSIDER")
 
 
-def comment_text(comment, location=False):
-    """The comment as posted: the repo review format's `**[LEVEL]** Title` heading, then the body.
+def comment_text(comment, location=False, domain=True):
+    """The comment as posted: the repo review format's `**[LEVEL]** (Domain) Title` heading, then the body.
+    Domain: the checks that found it ("Repo conventions"), left out when none is known.
     location: name the file and line too, for comments that go in the review's body."""
-    heading = f'**[{comment["severity"]}]**' + (f' {comment["title"]}' if comment["title"] else "")
+    domains = [AGENT_LABELS[f"prr-{name}"] for name in sources(comment) if f"prr-{name}" in CHECKERS] if domain else []
+    heading = f'**[{comment["severity"]}]**' + (f' ({", ".join(domains)})' if domains else "") \
+        + (f' {comment["title"]}' if comment["title"] else "")
     where = ""
     if location and comment["path"]:
         where = f'`{comment["path"]}' + (f':{comment["line"]}' if comment["line"] else "") + "`\n\n"

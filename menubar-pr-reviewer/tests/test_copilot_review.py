@@ -41,9 +41,22 @@ def test_severity(given, level):
 
 
 def test_comment_text():
-    assert cr.comment_text(comment()) == "**[SHOULD-FIX]** Title\n\nBody."
-    assert cr.comment_text(comment(title="")) == "**[SHOULD-FIX]**\n\nBody."
-    assert cr.comment_text(comment(), location=True) == "**[SHOULD-FIX]** Title\n\n`src/a.ts:11`\n\nBody."
+    assert cr.comment_text(comment()) == "**[SHOULD-FIX]** (Technical correctness) Title\n\nBody."
+    assert cr.comment_text(comment(title="")) == "**[SHOULD-FIX]** (Technical correctness)\n\nBody."
+    assert cr.comment_text(comment(), location=True) == \
+        "**[SHOULD-FIX]** (Technical correctness) Title\n\n`src/a.ts:11`\n\nBody."
+
+
+def test_comment_text_names_every_check_that_found_it():
+    both = dict(comment(), sources=["code", "conventions"])
+    assert cr.comment_text(both).startswith("**[SHOULD-FIX]** (Technical correctness, Repo conventions) Title")
+    for unknown in ("", "main", "verify", "made-up"):  # no domain rather than a wrong one
+        assert cr.comment_text(dict(comment(), source=unknown)) == "**[SHOULD-FIX]** Title\n\nBody."
+
+
+def test_already_on_pr_matches_comments_posted_before_domains():
+    old = {"author": "me", "path": "src/a.ts", "line": 11, "body": "**[SHOULD-FIX]** Title\n\nBody."}
+    assert cr.already_on_pr(comment(), [old])
 
 
 def test_read_result_validates_and_orders_by_level(tmp_path):
@@ -69,7 +82,7 @@ def test_edits_are_kept_in_the_result(tmp_path):
     cr.save_result(str(tmp_path), result)
     again = cr.read_result(str(tmp_path))
     assert again == result
-    assert cr.comment_text(again["comments"][0]) == "**[NITPICK]** Mine\n\nMy words."
+    assert cr.comment_text(again["comments"][0]) == "**[NITPICK]** (Technical correctness) Mine\n\nMy words."
 
 
 def test_every_subagent_that_found_a_comment_is_kept(tmp_path):

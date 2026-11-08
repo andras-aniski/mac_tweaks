@@ -50,9 +50,38 @@ def test_tickets_are_read_from_the_result(tmp_path):
         "ABC-2",
     ]}))
     result = cr.read_result(str(tmp_path))
-    assert result["tickets"] == [{"key": "SBEUJE-5121", "read": False, "reason": "asked to sign in"},
-                                 {"key": "ABC-1", "read": True, "reason": ""}]
+    assert result["tickets"] == [{"key": "SBEUJE-5121", "read": False, "skipped": False, "reason": "asked to sign in"},
+                                 {"key": "ABC-1", "read": True, "skipped": False, "reason": ""}]
     assert [t["key"] for t in cr.unread_tickets(result)] == ["SBEUJE-5121"]
+
+
+def test_a_ticket_left_unopened_on_purpose_isnt_a_failure(tmp_path):
+    (tmp_path / "result.json").write_text(json.dumps({"summary": "S", "comments": [], "tickets": [
+        {"key": "ABC-100", "read": False, "skipped": True, "reason": "Named as parent context only."},
+        {"key": "ABC-1", "read": True, "skipped": True},  # read after all: not skipped
+        {"key": "ABC-2", "read": False, "reason": "asked to sign in"},
+    ]}))
+    result = cr.read_result(str(tmp_path))
+    assert [t["key"] for t in cr.skipped_tickets(result)] == ["ABC-100"]
+    assert [t["key"] for t in cr.unread_tickets(result)] == ["ABC-2"]
+    assert cr.note_access(str(tmp_path), result)  # no Atlassian server: only the one it tried says so
+    assert result["tickets"][0]["reason"] == "Named as parent context only."
+
+
+def test_a_review_that_only_skipped_a_ticket_shows_nothing_in_red(app, monkeypatch):
+    load(app, make_pr(1, ready_h=5))
+    app.state["reviews"][key(1)] = {"status": "running", "session": "s", "started": NOW, "pid": 1}
+    workdir = m.review_dir(key(1))
+    os.makedirs(workdir)
+    with open(os.path.join(workdir, "result.json"), "w") as f:
+        json.dump({"summary": "S", "comments": [], "tickets": [
+            {"key": "ABC-100", "read": False, "skipped": True, "reason": "Parent context only."}]}, f)
+    monkeypatch.setattr(cr, "alive", lambda pid: False)
+    monkeypatch.setattr(cr, "credits", lambda workdir, session: {"total": 1.0, "agents": []})
+    app._check_reviews()
+    job = app.state["reviews"][key(1)]
+    assert job["status"] == "done" and job["unread_tickets"] == []
+    assert all(rgb != m.RED for _, rgb in app._review_detail(job, app.info["acme/web"]["prs"][0], NOW))
 
 
 def test_an_older_result_has_no_tickets(tmp_path):

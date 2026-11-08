@@ -363,7 +363,6 @@ class PRRowView(NSView):
         link = self.link.frame().size
         right = x - 4 - link.width
         width = right - 6 - TEXT_X
-        self._fit_detail(width)
         title = max(TITLE_LINE, self._text_height(self.title_label, width))
         detail = max(DETAIL_LINE, self._text_height(self.detail_label, width))
         height = 3 + title + detail + 4
@@ -376,15 +375,6 @@ class PRRowView(NSView):
             size = button.frame().size
             button.setFrameOrigin_(NSMakePoint(x, (height - size.height) / 2))
             x += size.width + 4
-
-    @objc.python_method
-    def _fit_detail(self, width):
-        """Who and the status on one line if they fit, otherwise the status on a line of its own."""
-        self.status_below = False
-        self._color_detail()
-        if self.status and self._text_height(self.detail_label, width) > DETAIL_LINE:
-            self.status_below = True
-            self._color_detail()
 
     @objc.python_method
     def _text_height(self, label, width):
@@ -428,7 +418,7 @@ class PRRowView(NSView):
         """who: the repo, author and date. status: what follows, as [(text, rgb or None for the secondary color)],
         the first starting with " · "."""
         self.title_label.setStringValue_(title)
-        self.who, self.status, self.status_below = who, status, False  # _layout decides again
+        self.who, self.status, self.status_below = who, status, bool(status)  # the status on a line of its own
         self.led.setImage_(led_image(led))
         self._color_text()
         self._layout()
@@ -936,6 +926,14 @@ class ReviewWindow:
                          "review again.\n", RichText().small, NSColor.systemRedColor())
             text.add(f'{"Its" if len(unread) == 1 else "Their"} acceptance criteria weren\'t checked.\n',
                      RichText().small, secondary)
+            block(text, pad)
+            y += 18
+        not_opened = copilot_review.skipped_tickets(self.result)
+        if not_opened:  # left out on purpose, e.g. a parent ticket: nothing to fix
+            text = RichText().add("Not opened: " + ", ".join(t["key"] for t in not_opened) + "\n", RichText().bold,
+                                  secondary)
+            for t in not_opened:
+                text.add(f'{t["key"]}: {t["reason"] or "no reason given"}\n', RichText().small, secondary)
             block(text, pad)
             y += 18
         if self.summary:
@@ -2693,7 +2691,7 @@ class PRReviewerApp(rumps.App):
             credits = copilot_review.credits_so_far(job["session"])
             spent = f" · {credits:.1f} AIC" if credits is not None else ""
             auto = " (automatic)" if job.get("auto") else ""
-            return [(f' · reviewing{auto} {duration(now - job["started"])}{spent}', ORANGE)] + stale
+            return [(f' · reviewing{auto} for {duration(now - job["started"])}{spent}', ORANGE)] + stale
         if status == "done":
             n, must = job["comments"], job.get("must_fix", 0)
             detail = [(f' · {n} comment{"s" if n != 1 else ""}', GREEN if n else BLUE)]
