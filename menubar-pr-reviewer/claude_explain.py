@@ -102,6 +102,8 @@ def comment_markdown(comment, sources=None):
         lines.append("A general comment, not on a line")
     if comment.get("source"):
         lines.append(f'Raised by: the {(sources or {}).get(comment["source"], comment["source"])} check')
+    if comment.get("reply_to"):
+        lines.append(f'Posted as a reply in the reviewer\'s earlier thread, which it reopens: {comment["reply_to"]}')
     return "\n".join(lines) + "\n\n" + comment["body"]
 
 

@@ -240,7 +240,7 @@ class SettingsWindow:
             self.view.addSubview_(box)
             self.agent_checks[name] = box
         self.agent_wells = {}  # the checks' colours in the review window; Verification has none
-        for name in copilot_review.CHECKERS:
+        for name in copilot_review.FINDERS:
             well = NSColorWell.colorWellWithStyle_(NSColorWellStyleMinimal)
             well.setToolTip_(f"The colour of {copilot_review.AGENT_LABELS[name]} in the review window")
             self._on(well, lambda name=name: self._pick_color(name))
@@ -503,7 +503,9 @@ class SettingsWindow:
         else:
             self.agents_hint.setAttributedStringValue_(_colored([(
                 "The checks run in parallel, then Verification checks their findings against the code: only what it "
-                "signs off reaches you. Each uses its own AI credits. Untick one to skip it in the reviews that start "
+                "signs off reaches you. Follow-up runs with them on a PR you commented on before: it checks whether "
+                "the author addressed each of your comments, and raises again the ones resolved without a fix. Each "
+                "uses its own AI credits. Untick one to skip it in the reviews that start "
                 "from now on. Click a colour to change how the comments a check found are marked in the review "
                 "window.", None)]))
         for name, (box, _) in self.checks.items():

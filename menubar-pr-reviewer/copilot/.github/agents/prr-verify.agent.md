@@ -27,6 +27,8 @@ Then give each finding one verdict:
 - `question`: you can't tell whether the problem is real or whether the fix works, e.g. it depends on runtime data, a service or intent the code doesn't show. Give it as a `QUESTION` to the author, without a `**Suggestion:**`.
 - `rejected`: the problem isn't real, isn't in the PR, or an existing comment already makes it. Say why.
 
+A finding whose `source` is `followup` raises an earlier comment of the reviewer again on purpose: its thread was resolved, but the problem is still there. It's posted as a reply in that thread. That earlier comment doesn't count as already making it; check instead that the problem is still in the code at the head, as for any finding. A thread resolved without a reply isn't the author declining the comment, whatever its level: never reject a follow-up for that, or as noise. Reject it only when the code at the head shows the problem is gone, or a reply in the thread explains why the author didn't change it.
+
 Judge whether a finding holds, never whether it's worth posting: a real problem that's small is `confirmed` or `corrected` at a lower level, never `rejected` for being minor. The orchestrator has already decided what's worth a comment.
 
 When you're unsure between two verdicts, pick the more careful one: `question` over `confirmed`, `rejected` over `question` when the code shows the finding is wrong.

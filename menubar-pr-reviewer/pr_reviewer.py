@@ -31,6 +31,7 @@ from AppKit import (
     NSApp,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
+    NSBackgroundColorAttributeName,
     NSAttributedString,
     NSBackingStoreBuffered,
     NSBezelStyleRounded,
@@ -58,6 +59,7 @@ from AppKit import (
     NSImageView,
     NSItalicFontMask,
     NSLineBreakByTruncatingTail,
+    NSLinkAttributeName,
     NSMenu,
     NSMaxXEdge,
     NSMaxYEdge,
@@ -102,7 +104,7 @@ from AppKit import (
     NSWindowStyleMaskResizable,
     NSWindowStyleMaskTitled,
 )
-from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSObject, NSRunLoop, NSRunLoopCommonModes
+from Foundation import NSURL, NSMakePoint, NSMakeRect, NSMakeSize, NSObject, NSRunLoop, NSRunLoopCommonModes
 from PyObjCTools import AppHelper
 
 DEFAULT_POLL_MINUTES = 15
@@ -139,6 +141,7 @@ AGENT_COLORS = {  # the checks' colours by default, in the review window; each c
     "prr-tests": "#34C759",  # green
     "prr-simplicity": "#A2845E",  # brown
     "prr-conventions": "#D4A72C",  # ochre
+    "prr-followup": "#FF2D55",  # pink
 }
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -546,15 +549,20 @@ class RichText:
         self.small = NSFont.systemFontOfSize_(11)
         self.code = NSFont.monospacedSystemFontOfSize_weight_(12, 0)
 
-    def add(self, s, font=None, color=None, style=None):
+    def add(self, s, font=None, color=None, style=None, link=None, background=None):
         attrs = {NSFontAttributeName: font or self.body, NSForegroundColorAttributeName: color or NSColor.labelColor()}
+        if background:
+            attrs[NSBackgroundColorAttributeName] = background
         if style:
             attrs[NSParagraphStyleAttributeName] = style
+        if link:  # a selectable text view opens it on a click
+            attrs[NSLinkAttributeName] = NSURL.URLWithString_(link)
         self.text.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(s, attrs))
         return self
 
     def markdown(self, s, color=None, style=None, small=False):
-        """**bold**, *italic*, `code` and fenced code blocks; in a colour, a paragraph style, or small, if given."""
+        """**bold**, *italic*, `code`, [links](https://…) and fenced code blocks; in a colour, a paragraph style, or
+        small, if given. A link to a relative path stays as written: the path says more than its text."""
         body = self.small if small else self.body
         bold = NSFont.systemFontOfSize_weight_(body.pointSize(), NSFontWeightSemibold)
         code = NSFont.monospacedSystemFontOfSize_weight_(body.pointSize() - 1, 0)
@@ -563,8 +571,12 @@ class RichText:
                 self.add(part, code, color, style)
                 continue
             # an italic's stars hug its text, so `a * b * c` stays as it is
-            for token in re.split(r"(\*\*[^*\n]+\*\*|`[^`\n]+`|(?<![\w*])\*[^*\s](?:[^*\n]*[^*\s])?\*(?![\w*]))", part):
-                if token.startswith("**") and token.endswith("**") and len(token) > 4:
+            for token in re.split(r"(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?://[^)\s]+\)"
+                                  r"|(?<![\w*])\*[^*\s](?:[^*\n]*[^*\s])?\*(?![\w*]))", part):
+                link = re.fullmatch(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", token)
+                if link:
+                    self.add(link.group(1), body, color, style, link=link.group(2))
+                elif token.startswith("**") and token.endswith("**") and len(token) > 4:
                     self.add(token[2:-2], bold, color, style)
                 elif token.startswith("*") and token.endswith("*") and len(token) > 2:
                     italic = NSFontManager.sharedFontManager().convertFont_toHaveTrait_(body, NSItalicFontMask)
@@ -698,7 +710,12 @@ class ReviewWindow:
     WIDTH, HEIGHT = 760, 600
     PANE_W = 480
     SOURCES = {"acceptance": "Acceptance criteria", "docs": "Docs alignment", "code": "Technical correctness",
-               "tests": "Test coverage", "simplicity": "Simplicity", "conventions": "Repo conventions"}
+               "tests": "Test coverage", "simplicity": "Simplicity", "conventions": "Repo conventions",
+               "followup": "Follow-up"}
+    # the follow-up's verdicts on my earlier comments: (label, colour), in the order they're listed
+    FOLLOWUPS = {"not-addressed": ("Not addressed", RED), "partly": ("Partly addressed", ORANGE),
+                 "pushed-back": ("Author pushed back", AMBER), None: ("Not checked", GRAY),
+                 "gone": ("Code gone", GRAY), "addressed": ("Addressed", GREEN)}
     VERDICTS = {"confirmed": "verified", "corrected": "corrected in verification",
                 "question": "made a question in verification",
                 copilot_review.CORRECTED_BY_CLAUDE: "corrected by Claude"}
@@ -954,6 +971,65 @@ class ReviewWindow:
                 block(RichText().add("Summary", RichText().bold).add(note + "\n", RichText().small, secondary)
                       .markdown(self.summary), pad)
             y += 18
+        earlier = sorted((f for f in self.result.get("followups") or [] if f["verdict"] != "no-request"),
+                         key=lambda f: list(self.FOLLOWUPS).index(f["verdict"]))
+        if earlier:  # what became of my earlier comments: whether the author addressed them
+            counts = copilot_review.followup_counts(self.result)
+            tally = [f'{n} {label}' for n, label in ((counts["not_fixed"], "not fixed"),
+                                                     (counts["pushed_back"], "pushed back"),
+                                                     (counts["unchecked"], "not checked"),
+                                                     (counts["addressed"], "addressed")) if n]
+            raised = any(c.get("reply_to") for c in self.comments)
+            unanswered = sum(1 for f in earlier if self._no_reply(f))
+            note = "  ·  ".join(tally) + ("." if tally else "")
+            if raised:
+                note += " Resolved ones that weren't fixed are raised again below, as replies in their threads."
+            heading = RichText().add(f"Your earlier comments ({len(earlier)})", RichText().bold)
+            if unanswered:
+                heading.add("   ").add(f" {unanswered} with no reply ", NSFont.boldSystemFontOfSize_(11),
+                                       NSColor.whiteColor(), background=color(RED))
+            block(heading.add("\n").add(note.strip() + "\n" if note.strip() else "", RichText().small, secondary), pad)
+            pending = {c.get("reply_to") for c in self.comments}  # threads a comment below replies in
+            for f in earlier:
+                y += 8
+                right = width - pad  # the links at the end of the row's first line, right to left
+                links = [("Open ↗", partial(webbrowser.open, f["url"]))] if f.get("url") else []
+                # an unfixed comment that no comment below raises again (in an open thread, a resolved one
+                # Verification dropped, or a general comment): reply to it, which reopens a resolved thread
+                if self.actions.get("reopen") and f.get("url") and f.get("kind") in ("thread", "general") \
+                        and not f.get("reopened") and f["verdict"] in copilot_review.NOT_FIXED \
+                        and f["url"] not in pending:
+                    links.append(("Reopen…" if f.get("resolved") else "Reply…",
+                                  partial(AppHelper.callAfter, self.actions["reopen"], f)))
+                for title, callback in links:
+                    link = self._link(title, callback, self.row_targets, small=True)
+                    right -= link.frame().size.width
+                    link.setFrameOrigin_(NSMakePoint(right, y))
+                    doc.addSubview_(link)
+                    right -= 12
+                label, rgb = self.FOLLOWUPS[f["verdict"]]
+                text = RichText().add(label, NSFont.systemFontOfSize_weight_(13, NSFontWeightSemibold), color(rgb))
+                badge = None
+                if f.get("reopened"):  # I followed it up from here: the author's turn
+                    badge = (" REOPENED " if f.get("resolved") else " REPLIED ", BLUE)
+                elif self._no_reply(f):  # nobody answered it: the one to chase
+                    badge = (" NO REPLY ", RED)
+                if badge:
+                    text.add("  ").add(badge[0], NSFont.boldSystemFontOfSize_(11), NSColor.whiteColor(),
+                                       background=color(badge[1]))
+                where = f.get("path") or "General comment"
+                where += f':{f["line"]}' if f.get("path") and f.get("line") else ""
+                state = None if f.get("resolved") is None else \
+                    "open" if f.get("reopened") or not f["resolved"] else "resolved"  # reopened: open again
+                if f.get("url") and f["url"] in pending and not f.get("reopened"):
+                    state += ", raised again below"
+                text.add("  ·  " + where + (f"  ·  {state}" if state else ""), RichText().small, secondary)
+                text.add("\n" + (f'[{f["severity"]}] ' if f.get("severity") else "")).markdown(f.get("title") or "")
+                text.add("\n")
+                if f["reason"]:
+                    text.markdown(f["reason"], secondary, small=True).add("\n")
+                block(text, indent, width - pad - right)
+            y += 18
         block(RichText().add(f'{"Comments" if self.past else "Comments to push"} ({len(self.comments)})\n',
                              RichText().bold)
               .add(f"{skipped} more {'are' if skipped != 1 else 'is'} already on the PR and left out.\n"
@@ -967,8 +1043,12 @@ class ReviewWindow:
                 extra = ["pushed" if c["id"] in self.past["pushed"] else "not pushed"]
             else:
                 checkbox(i, self.picked[i])
-                extra = ["goes in the review's text: the line isn't in the diff"] \
-                    if c["path"] and not any(c is d for d in inline) else []
+                if c.get("reply_to"):
+                    extra = ["replies in your earlier thread, and reopens it"]
+                elif c["path"] and not any(c is d for d in inline):
+                    extra = ["goes in the review's text: the line isn't in the diff"]
+                else:
+                    extra = []
             code = self.code.get((c["path"], c["line"]))
             if i in self.editing:
                 heading = self._add_where(RichText(), c, extra)
@@ -1526,6 +1606,15 @@ class ReviewWindow:
             x -= button.frame().size.width
             button.setFrameOrigin_(NSMakePoint(x, 14))
             x -= 8
+
+    @staticmethod
+    def _no_reply(followup):
+        """An earlier comment of mine that isn't fixed (or wasn't checked) and that nobody answered: in its thread, or
+        for a general one, the author in the conversation since. Unknown (older reviews) doesn't count, nor one I've
+        replied to from the window: that's marked as such."""
+        return followup.get("answered") is False and not followup.get("reopened") \
+            and (followup["verdict"] in copilot_review.NOT_FIXED
+                                                       or followup["verdict"] is None)
 
     def _link(self, title, callback, targets, small=False):
         """A borderless button that looks like a link; small: in the size of the comment's details."""
@@ -2629,6 +2718,8 @@ class PRReviewerApp(rumps.App):
         status = []
         if total:
             status += [(" · ", None), (f"{resolved}/{total} resolved", GREEN if resolved == total else None)]
+        for i, segment in enumerate(self._followup_detail(job)):  # "3/3 resolved, 1 not fixed"
+            status += [(", " if total or i else " · ", None), segment]
         status += self._review_detail(job, pr, now)
         if not reviewed:  # back in To review
             row.set_button(1, *(("Approving…", ORANGE) if key in self.approving else ("Approve",)))
@@ -2638,6 +2729,22 @@ class PRReviewerApp(rumps.App):
             row.fill(title, who, status, ORANGE)
             return
         row.fill(title, who, status, led)
+
+    @staticmethod
+    def _followup_detail(job):
+        """What the review's follow-up found of my earlier comments: those not fixed, pushed back on, or not checked.
+        Any of them keeps the PR from being approved automatically."""
+        counts = (job or {}).get("followups") if (job or {}).get("status") == "done" else None
+        if not counts:
+            return []
+        detail = []
+        if counts["not_fixed"]:
+            detail.append((f'{counts["not_fixed"]} not fixed', RED))
+        if counts["pushed_back"]:
+            detail.append((f'{counts["pushed_back"]} pushed back', AMBER))
+        if counts.get("unchecked"):
+            detail.append((f'{counts["unchecked"]} not checked', AMBER))
+        return detail
 
     def _budget_used_up(self):
         budget = self.config.get("monthly_budget")
@@ -2846,6 +2953,9 @@ class PRReviewerApp(rumps.App):
             shutil.rmtree(workdir, ignore_errors=True)
             os.makedirs(workdir)
             meta = copilot_review.prepare(key, workdir, clones_dir(), token, repo_admins(self.config, key))
+            if not meta.get("previous"):  # no earlier comments of mine to follow up
+                options = dict(options, agents=[a for a in options["agents"] if a != copilot_review.FOLLOWUP])
+            meta["followup"] = copilot_review.FOLLOWUP in options["agents"]
             # the budget only keeps reviews from starting: one cut off by it would leave no result to show
             proc = copilot_review.start(key, workdir, session, meta["base"], **options,
                                         max_ai_credits=self.config.get("copilot_max_ai_credits"))
@@ -2863,7 +2973,7 @@ class PRReviewerApp(rumps.App):
             copilot_review.stop(proc.pid)
             return
         self.procs[key] = proc
-        job.update(status="running", pid=proc.pid, head=meta["head"])
+        job.update(status="running", pid=proc.pid, head=meta["head"], followup=meta["followup"])
         self._save_state()
         self._render()
 
@@ -2915,8 +3025,16 @@ class PRReviewerApp(rumps.App):
             if job["comments"] and automation["push"] and job.get("auto"):
                 if self._settled(key, job):
                     self._auto_act(key, "push")
-            elif not job["comments"] and automation["approve"] and key in to_review and not self._mine(pr):
+            elif not job["comments"] and automation["approve"] and key in to_review and not self._mine(pr) \
+                    and not self._followups_open(job):
                 self._auto_act(key, "approve")
+
+    @staticmethod
+    def _followups_open(job):
+        """How many of my earlier comments the review found not fixed, pushed back on, or couldn't check (the
+        follow-up gave them no verdict): mine to look at before the PR is approved."""
+        counts = job.get("followups") or {}
+        return counts.get("not_fixed", 0) + counts.get("pushed_back", 0) + counts.get("unchecked", 0)
 
     def _auto_settle(self, key):
         """With Explain automatically or Re-check automatically on, take the next step of the loop on each comment of
@@ -3017,8 +3135,10 @@ class PRReviewerApp(rumps.App):
             try:
                 result = copilot_review.read_result(workdir)
                 held = job.get("verified") and copilot_review.signed_off(result)
-                if copilot_review.note_access(workdir, result) or held:
+                joined = job.get("followup") and copilot_review.note_followups(workdir, result)
+                if copilot_review.note_access(workdir, result) or held or joined:
                     copilot_review.save_result(workdir, result)  # what verification didn't sign off is held back
+                job["followups"] = copilot_review.followup_counts(result)
                 comments = result["comments"]
                 job["comments"] = len(comments)
                 job["must_fix"] = sum(1 for c in comments if c["severity"] == "MUST-FIX")
@@ -3194,6 +3314,7 @@ class PRReviewerApp(rumps.App):
             "stop_explain": partial(self.stop_explain, key, session),
             "explanation": partial(self.explanation, key, session),
             "recheck": partial(self.recheck, key, session),
+            "reopen": partial(self._reopen, key, session),
         }, stale=new_commits(pr, job), summary_new=summary is not None, code=code,
             colors=agent_colors(self.config))
         self.windows[key] = window
@@ -3573,6 +3694,71 @@ class PRReviewerApp(rumps.App):
         self._auto_settle(key)  # Claude explains the new text
         self._save_state()
         self._render()
+
+    def _reopen(self, key, session, followup):
+        """Reply to an earlier comment of mine the review found not fixed, with the text I confirm, which starts as the
+        follow-up's reason: in its thread, unresolving it first if it's resolved; for a general comment, which has no
+        thread, in the PR's conversation, with a link to it."""
+        job = self.state["reviews"].get(key)
+        window = self.windows.get(key)
+        if not job or job["session"] != session or not window:
+            return
+        # a fix or a reason: either settles it, so the reply asks for both
+        if followup["verdict"] == "partly":
+            lead, ask = "Only partly fixed", "Could you finish it, or reply here with why you'd leave the rest as it is?"
+        else:
+            lead, ask = "Still not fixed", "Could you fix it, or reply here with why you'd keep it as it is?"
+        title = followup.get("title") or "your comment"
+        resolved = followup.get("resolved")
+        general = followup.get("kind") == "general"
+        text = f'{lead}: {followup["reason"]}\n\n{ask}'
+        if general:
+            message = "Posts this in the PR's conversation, which notifies the author."
+            text = f'About my earlier comment, [{followup.get("title") or "here"}]({followup["url"]}):\n\n{text}'
+        elif resolved:
+            message = "Reopens the thread on GitHub and posts this reply in it, which notifies the author."
+        else:
+            message = "Posts this reply in the thread on GitHub, which notifies the author."
+        response = rumps.Window(
+            message, f'Reopen "{title}"' if resolved else f'Reply to "{title}"', default_text=text,
+            ok="Reopen and reply" if resolved else "Reply", cancel="Cancel", dimensions=(460, 140),
+        ).run()
+        if response.clicked != 1 or not response.text.strip():
+            return
+        body = response.text.strip()
+
+        def worker():
+            try:
+                if general:
+                    copilot_review.comment_on_pr(key, body, self.token or gh_token())
+                else:
+                    copilot_review.reply_in_thread(key, followup["url"], body, self.token or gh_token())
+            except urllib.error.HTTPError as e:
+                AppHelper.callAfter(rumps.alert, f"Couldn't reply on {key}", http_error_text(e))
+                return
+            except Exception as e:
+                AppHelper.callAfter(rumps.alert, f"Couldn't reply on {key}", str(e))
+                return
+            AppHelper.callAfter(self._reopened, key, session, followup["id"])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _reopened(self, key, session, fid):
+        """Mark that I replied to the earlier comment, so its window and Past reviews say so."""
+        job = self.state["reviews"].get(key)
+        if not job or job["session"] != session:
+            return
+        window = self.windows.get(key)
+        try:
+            result = window.result if window else copilot_review.read_result(review_dir(key))
+            for f in result["followups"]:
+                if f["id"] == fid:
+                    f["reopened"] = True
+            copilot_review.save_result(review_dir(key), result)
+        except Exception as e:
+            notify(f"Replied on {key}", f"but couldn't note it in the review: {e}")
+        if window:
+            window._rebuild()
 
     def _push_review(self, key, comments, summary, approve=False, latest=False):
         """Post the comments as one review on the reviewed commit. approve: that review also approves the PR, so the

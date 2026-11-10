@@ -42,11 +42,17 @@ AGENT_LABELS = {
     "prr-tests": "Test coverage",
     "prr-simplicity": "Simplicity",
     "prr-conventions": "Repo conventions",
+    "prr-followup": "Follow-up",
     "prr-verify": "Verification",
 }
 SUBAGENTS = [name for name in AGENT_LABELS if name != "main"]
 VERIFIER = "prr-verify"  # runs after the others, and signs off their merged findings
-CHECKERS = [name for name in SUBAGENTS if name != VERIFIER]  # check the PR in parallel; the comments' sources
+FOLLOWUP = "prr-followup"  # checks my earlier comments on the PR; only runs when there are some
+CHECKERS = [name for name in SUBAGENTS if name not in (VERIFIER, FOLLOWUP)]  # check the PR's files in parallel
+FINDERS = CHECKERS + [FOLLOWUP]  # the comments' sources
+# the follow-up's verdict on each of my earlier comments
+FOLLOWUP_VERDICTS = ["addressed", "partly", "not-addressed", "pushed-back", "gone", "no-request"]
+NOT_FIXED = ("partly", "not-addressed")
 VERDICTS = ["confirmed", "corrected", "question"]  # the verifier's, on the comments it signed off
 CORRECTED_BY_CLAUDE = "corrected_by_claude"  # in a verification from when I could put Claude's version in place of a comment
 # Copilot only reads and reports: the app posts the comments, after you've seen them. The PR's description and
@@ -75,6 +81,23 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       closingIssuesReferences(first: 10) { nodes { number title url body } }
+    }
+  }
+}
+"""
+# Review threads, with whether they're resolved, which REST doesn't say; pending comments aren't posted yet
+THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: 100) { nodes { databaseId state author { login } body url } }
+        }
+      }
     }
   }
 }
@@ -170,29 +193,174 @@ def api_all(path, token):
         page += 1
 
 
-def existing_comments(key, token):
-    """Every comment on the PR, by anyone: [{"author", "path", "line", "body"}]; path is None for general ones.
-    Approvals are in it too, with or without a text, marked "approved": True."""
+def pr_threads(key, token):
+    """(my login, the PR's review threads): [{"node_id", "resolved", "outdated", "path", "line", "original_line",
+    "comments": [{"id", "author", "body", "url"}]}], the comments in order, the pending ones left out."""
+    owner, name, number = split_key(key)
+    nodes, after, me = [], None, None
+    while True:
+        data = api("POST", "/graphql", token, {"query": THREADS_QUERY, "variables": {
+            "owner": owner, "name": name, "number": number, "after": after,
+        }}).get("data") or {}
+        me = me or (data.get("viewer") or {}).get("login")
+        page = ((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {}
+        nodes += page.get("nodes") or []
+        info = page.get("pageInfo") or {}
+        if not (info.get("hasNextPage") and info.get("endCursor")):
+            break
+        after = info["endCursor"]
+    threads = []
+    for t in nodes:
+        comments = [{"id": c.get("databaseId"), "author": (c.get("author") or {}).get("login", "ghost"),
+                     "body": c.get("body") or "", "url": c.get("url")}
+                    for c in (t.get("comments") or {}).get("nodes") or [] if c.get("state") != "PENDING"]
+        if comments:
+            threads.append({"node_id": t.get("id"), "resolved": t.get("isResolved") is True, "outdated": t.get("isOutdated") is True,
+                            "path": t.get("path"), "line": t.get("line"), "original_line": t.get("originalLine"),
+                            "comments": comments})
+    return me, threads
+
+
+UNRESOLVE = """
+mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }
+"""
+
+
+def reply_in_thread(key, url, body, token, threads=None):
+    """Reopen the thread my earlier comment at url started: unresolve it, if it's resolved, then post body as a reply
+    in it, which notifies the author. Unresolving first, so a retry after a failed reply doesn't reply twice.
+    threads: pr_threads()'s, fetched if not given."""
+    owner, name, number = split_key(key)
+    if threads is None:
+        threads = pr_threads(key, token)[1]
+    thread = next((t for t in threads if t["comments"][0]["url"] == url), None)
+    if thread is None:
+        raise RuntimeError("The earlier comment's thread isn't on the PR any more.")
+    if thread["resolved"]:
+        data = api("POST", "/graphql", token, {"query": UNRESOLVE, "variables": {"id": thread["node_id"]}})
+        if (data or {}).get("errors"):
+            raise RuntimeError("GitHub didn't reopen the thread: " + "; ".join(
+                str(e.get("message") or e) for e in data["errors"]))
+        thread["resolved"] = False
+    api("POST", f'/repos/{owner}/{name}/pulls/{number}/comments/{thread["comments"][0]["id"]}/replies', token,
+        {"body": body})
+
+
+def comment_on_pr(key, body, token):
+    """Post body in the PR's conversation, e.g. a follow-up on an earlier general comment of mine, which has no thread
+    to reply in."""
+    owner, name, number = split_key(key)
+    api("POST", f"/repos/{owner}/{name}/issues/{number}/comments", token, {"body": body})
+
+
+def existing_comments(key, token, threads=None):
+    """Every comment on the PR, by anyone: [{"author", "path", "line", "body", "url", "at"}]; path is None for general
+    ones, at is when it was posted (ISO 8601, "" when unknown). Approvals are in it too, with or without a text, marked "approved": True; the comments of resolved threads
+    are marked "resolved": True. threads: pr_threads()'s, fetched if not given."""
     owner, name, number = split_key(key)
     base = f"/repos/{owner}/{name}"
+    if threads is None:
+        threads = pr_threads(key, token)[1]
+    resolved = {c["id"] for t in threads if t["resolved"] for c in t["comments"]}
 
     def login(c):
         return (c.get("user") or {}).get("login", "ghost")
 
     comments = [
-        {"author": login(c), "path": c["path"], "line": c.get("line") or c.get("original_line"), "body": c["body"]}
+        {"author": login(c), "path": c["path"], "line": c.get("line") or c.get("original_line"), "body": c["body"],
+         "url": c.get("html_url"), "at": c.get("created_at") or "", **({"resolved": True} if c.get("id") in resolved else {})}
         for c in api_all(f"{base}/pulls/{number}/comments", token)
     ]
     comments += [
-        {"author": login(c), "path": None, "line": None, "body": c["body"]}
+        {"author": login(c), "path": None, "line": None, "body": c["body"], "url": c.get("html_url"),
+         "at": c.get("created_at") or ""}
         for c in api_all(f"{base}/issues/{number}/comments", token)
     ]
     comments += [
-        {"author": login(r), "path": None, "line": None, "body": r.get("body") or "",
-         **({"approved": True} if r.get("state") == "APPROVED" else {})}
+        {"author": login(r), "path": None, "line": None, "body": r.get("body") or "", "url": r.get("html_url"),
+         "at": r.get("submitted_at") or "", **({"approved": True} if r.get("state") == "APPROVED" else {})}
         for r in api_all(f"{base}/pulls/{number}/reviews", token) if r.get("body") or r.get("state") == "APPROVED"
     ]
     return comments
+
+
+def is_bot(login):
+    return (login or "").lower().endswith(("[bot]", "-bot"))
+
+
+def previous_comments(me, threads, existing, author=None):
+    """My earlier comments on the PR, for the follow-up check: [{"id": "C1", "kind": "thread" or "general", "url",
+    "path", "line", "resolved" (None for a general one), "outdated", "severity", "title", "body", "replies":
+    [{"author", "body"}], "answered"}]. answered: whether anyone but me (and bots) replied in its thread; for a general
+    comment, whether the PR's author wrote in its conversation since, None when the author isn't known. Each thread I started is one; a general comment of mine is one per part of it, as the
+    app's reviews put each comment whose line isn't in the diff in their text, after the summary, between ---
+    lines."""
+    def mine(login):
+        return bool(me) and (login or "").lower() == me.lower()
+
+    items = []
+    for t in threads:
+        first = t["comments"][0]
+        if mine(first["author"]):
+            items.append({"kind": "thread", "url": first["url"], "path": t["path"],
+                          "line": t["line"] or t["original_line"], "resolved": t["resolved"],
+                          "outdated": t["outdated"], "body": first["body"].strip(),
+                          "replies": [{"author": c["author"], "body": c["body"].strip()} for c in t["comments"][1:]],
+                          "answered": any(not mine(c["author"]) and not is_bot(c["author"])
+                                          for c in t["comments"][1:])})
+    for e in existing:
+        if e["path"] is None and mine(e["author"]):
+            answered = None if not author or not e.get("at") else any(
+                o["path"] is None and (o["author"] or "").lower() == author.lower() and not mine(o["author"])
+                and o.get("at", "") > e["at"] for o in existing)
+            for part in parts(e["body"]):
+                if part.strip():
+                    items.append({"kind": "general", "url": e.get("url"), "path": None, "line": None,
+                                  "resolved": None, "outdated": False, "body": part.strip(), "replies": [],
+                                  "answered": answered})
+    for i, item in enumerate(items, 1):
+        heading = re.match(r"\*\*\[([A-Z-]+)\]\*\*(?:[ \t]*\([^)\n]*\))?[ \t]*", item["body"])
+        rest = item["body"][heading.end():] if heading else item["body"]
+        title = next((line.strip() for line in rest.splitlines() if line.strip()), "")
+        item.update(id=f"C{i}", severity=heading.group(1) if heading and heading.group(1) in SEVERITIES else None,
+                    title=title if len(title) <= 120 else title[:119] + "…")
+    return items
+
+
+def parts(body):
+    """A review's text cut at its --- lines, as the app joins the summary and the comments on lines outside the
+    diff. Only a --- after a blank line, outside code blocks: not a heading's underline or a line of YAML."""
+    found, lines, fenced = [], [], False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        if not fenced and line.strip() == "---" and (not lines or not lines[-1].strip()):
+            found.append("\n".join(lines))
+            lines = []
+        else:
+            lines.append(line)
+    return found + ["\n".join(lines)]
+
+
+def actionable(items):
+    """How many of previous_comments()'s items may ask the author for something: the threads, and the general
+    comments with a level, as the app posts them. A review's summary or an "LGTM" alone doesn't start a follow-up."""
+    return sum(1 for item in items if item["kind"] == "thread" or item["severity"])
+
+
+def previous_markdown(items):
+    """context/previous-comments.md: my earlier comments, for the follow-up check."""
+    def entry(item):
+        if item["kind"] == "thread":
+            where = f'thread on {item["path"]}' + (f':{item["line"]}' if item["line"] else "")
+            state = ("resolved" if item["resolved"] else "open") + (", outdated" if item["outdated"] else "")
+        else:
+            where, state = "general comment, in a review's text or the PR's conversation", "no thread to resolve"
+        replies = "".join(f'\n- {r["author"]}:\n\n{r["body"]}\n' for r in item["replies"])
+        return (f'## {item["id"]} · {where} · {state}\n\n{item["url"] or ""}\n\n{item["body"]}\n'
+                + (f"\n### Replies\n{replies}" if replies else "") + "\n")
+
+    return "".join(entry(item) for item in items) or "(no earlier comments)\n"
 
 
 def is_admin(login, admins):
@@ -216,12 +384,13 @@ def pr_markdown(key, pr, issues, admins=()):
 
 
 def comments_markdown(existing, admins=()):
-    """context/existing-comments.md, with the admins' comments and approvals marked."""
+    """context/existing-comments.md, with the admins' comments and approvals, and the resolved threads, marked."""
     def entry(c):
         who = c["author"] + (" (admin)" if is_admin(c["author"], admins) else "")
         if c.get("approved"):
             return f"- {who} approved the PR" + (f':\n\n{c["body"]}\n\n' if c["body"] else "\n\n")
-        return f'- {who}' + (f' on {c["path"]}:{c["line"]}' if c["path"] else "") + f':\n\n{c["body"]}\n\n'
+        return f'- {who}' + (f' on {c["path"]}:{c["line"]}' if c["path"] else "") \
+            + (" (resolved thread)" if c.get("resolved") else "") + f':\n\n{c["body"]}\n\n'
 
     return "".join(entry(c) for c in existing) or "(no comments yet)\n"
 
@@ -232,10 +401,15 @@ def _normalize(text):
 
 def already_on_pr(comment, existing):
     """True if an existing comment says (nearly) the same at the same place. Copilot already drops the ones that
-    say it in other words; this catches the ones posted since the review, e.g. by an earlier push."""
+    say it in other words; this catches the ones posted since the review, e.g. by an earlier push. A comment in a
+    resolved thread doesn't count against a follow-up: it raises one again on purpose, as it was resolved without a
+    fix."""
     texts = {_normalize(comment["body"])} | {_normalize(comment_text(comment, location, domain))  # domain: as posted
                                              for location in (False, True) for domain in (True, False)}  # before it
+    followup = "followup" in sources(comment)
     for e in existing:
+        if followup and e.get("resolved"):
+            continue
         if comment["path"] and e["path"] not in (None, comment["path"]):
             continue
         other = _normalize(e["body"])
@@ -342,7 +516,8 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     """Write the PR's context to workdir/context and check out its head in workdir/checkout. admins: the logins of
     the repo's tech lead and architects, marked in the context so Copilot doesn't ask them for their own sign-off.
 
-    Returns {"head": sha, "base": the base branch's ref in the checkout}.
+    Returns {"head": sha, "base": the base branch's ref in the checkout, "previous": how many earlier comments of
+    mine may ask the author for something, see actionable(): the follow-up runs only when there are some}.
     """
     owner, name, number = split_key(key)
     context = os.path.join(workdir, "context")
@@ -355,7 +530,12 @@ def prepare(key, workdir, clones_dir, token, admins=()):
     write(os.path.join(context, "pr.md"), pr_markdown(key, pr, issues, admins))
     write(os.path.join(context, "diff.patch"),
           api("GET", f"/repos/{owner}/{name}/pulls/{number}", token, accept="application/vnd.github.diff"))
-    write(os.path.join(context, "existing-comments.md"), comments_markdown(existing_comments(key, token), admins))
+    me, threads = pr_threads(key, token)
+    existing = existing_comments(key, token, threads)
+    write(os.path.join(context, "existing-comments.md"), comments_markdown(existing, admins))
+    previous = previous_comments(me, threads, existing, (pr.get("user") or {}).get("login"))
+    write(os.path.join(context, "previous-comments.md"), previous_markdown(previous))
+    write(os.path.join(context, "previous-comments.json"), json.dumps(previous, indent=2))
 
     # One full clone per repo, reused. Copilot's sandbox only reads inside the review folder, so each review gets
     # its own clone of it there (hardlinked, so it's quick): a worktree's .git would point outside.
@@ -383,7 +563,7 @@ def prepare(key, workdir, clones_dir, token, admins=()):
         git(["fetch", "--force", "--no-tags", "origin"] + refs, cwd=checkout)
     # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
     git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
-    return {"head": head, "base": f"origin/{base}"}
+    return {"head": head, "base": f"origin/{base}", "previous": actionable(previous)}
 
 
 def remove_checkout(workdir):
@@ -541,6 +721,60 @@ def tickets(value):
     return found
 
 
+FOLLOWUP_KEYS = ("kind", "url", "path", "line", "resolved", "outdated", "severity", "title",  # from previous_comments
+                 "answered")
+
+
+def followups(value):
+    """result.json's "followups": [{"id", "verdict": one of FOLLOWUP_VERDICTS or None (not checked), "reason"}],
+    and once note_followups() has joined them with my earlier comments, those comments' FOLLOWUP_KEYS too, and
+    "reopened": whether I replied in its thread from the review window, which reopens it if it was resolved."""
+    found = []
+    for f in value if isinstance(value, list) else []:
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and f["id"].strip():
+            verdict = str(f.get("verdict") or "").strip().lower().replace("_", "-").replace(" ", "-")
+            entry = {"id": f["id"].strip(), "verdict": verdict if verdict in FOLLOWUP_VERDICTS else None,
+                     "reason": str(f.get("reason") or "").strip()}
+            if "kind" in f:
+                entry.update({k: f.get(k) for k in FOLLOWUP_KEYS}, reopened=f.get("reopened") is True)
+            found.append(entry)
+    return found
+
+
+def note_followups(workdir, result):
+    """Join the follow-up's verdicts with my earlier comments in context/previous-comments.json, so the result says
+    on its own what each was, wherever it's shown: each earlier comment gets an entry, with verdict None when the
+    follow-up gave it none. A comment that raises an earlier thread of mine again gets its link as "reply_to", so it
+    goes in that thread. Returns whether it changed anything."""
+    if any("kind" in f for f in result["followups"]):
+        return False  # joined already
+    try:
+        with open(os.path.join(workdir, "context", "previous-comments.json")) as f:
+            previous = json.load(f)
+    except (OSError, ValueError):
+        return False
+    verdicts = {f["id"]: f for f in result["followups"]}
+    result["followups"] = [
+        {"id": item["id"], "verdict": (verdicts.get(item["id"]) or {}).get("verdict"),
+         "reason": (verdicts.get(item["id"]) or {}).get("reason", ""), **{k: item.get(k) for k in FOLLOWUP_KEYS},
+         "reopened": False}
+        for item in previous if isinstance(item, dict) and isinstance(item.get("id"), str)
+    ]
+    threads = {f["id"]: f["url"] for f in result["followups"] if f["kind"] == "thread" and f["url"]}
+    for c in result["comments"]:
+        if c.get("followup") in threads:
+            c["reply_to"] = threads[c["followup"]]
+    return bool(result["followups"])
+
+
+def followup_counts(result):
+    """{"not_fixed": partly or not addressed, "pushed_back", "addressed", "unchecked"} of my earlier comments, the
+    ones that asked for nothing left out."""
+    verdicts = [f["verdict"] for f in result.get("followups") or [] if f["verdict"] != "no-request"]
+    return {"not_fixed": sum(v in NOT_FIXED for v in verdicts), "pushed_back": verdicts.count("pushed-back"),
+            "addressed": verdicts.count("addressed"), "unchecked": verdicts.count(None)}
+
+
 # --- Re-checking one comment ------------------------------------------------------
 
 RECHECK_PROMPT_PATH = os.path.join(COPILOT_DIR, "recheck-prompt.md")
@@ -639,8 +873,9 @@ def alive(pid):
 def read_result(workdir):
     """Copilot's comments: {"summary": str, "summary_edited": bool,
     "comments": [{"id", "severity", "title", "path", "line", "body", "source", "sources", "edited",
-                  "verification"}],
-    "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "skipped", "reason"}]}; raises if missing.
+                  "verification", "followup", "reply_to"}],
+    "rejected": [{"title", "source", "reason"}], "tickets": [{"key", "read", "skipped", "reason"}],
+    "followups": see followups()}; raises if missing.
     id: the comment's place in Copilot's list, kept when the result is saved again, so it outlasts edits.
     verification: the verifier's {"verdict": one of VERDICTS, "note"}, or None when it didn't sign the comment off;
     CORRECTED_BY_CLAUDE as the verdict in reviews from when I could replace it with Claude's version.
@@ -678,6 +913,10 @@ def read_result(workdir):
             "sources": sources(c),
             "edited": c.get("edited") is True,  # by me, in the review window
             "verification": verification(c.get("verification")),
+            # a follow-up's: the earlier comment it raises again, and that comment's link once note_followups found
+            # its thread: then it's posted as a reply there, not as a new comment
+            "followup": c["followup"].strip() if isinstance(c.get("followup"), str) and c["followup"].strip() else None,
+            "reply_to": c["reply_to"] if isinstance(c.get("reply_to"), str) and c["reply_to"] else None,
         })
     comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Copilot's order within a level
     rejected = [{"title": str(r.get("title") or "").strip(), "source": str(r.get("source") or ""),
@@ -685,7 +924,7 @@ def read_result(workdir):
                 for r in result.get("rejected") or [] if isinstance(r, dict)]
     return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
             "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]],
-            "tickets": tickets(result.get("tickets"))}
+            "tickets": tickets(result.get("tickets")), "followups": followups(result.get("followups"))}
 
 
 def sources(comment):
@@ -735,7 +974,7 @@ def comment_text(comment, location=False, domain=True):
     """The comment as posted: the repo review format's `**[LEVEL]** (Domain) Title` heading, then the body.
     Domain: the checks that found it ("Repo conventions"), left out when none is known.
     location: name the file and line too, for comments that go in the review's body."""
-    domains = [AGENT_LABELS[f"prr-{name}"] for name in sources(comment) if f"prr-{name}" in CHECKERS] if domain else []
+    domains = [AGENT_LABELS[f"prr-{name}"] for name in sources(comment) if f"prr-{name}" in FINDERS] if domain else []
     heading = f'**[{comment["severity"]}]**' + (f' ({", ".join(domains)})' if domains else "") \
         + (f' {comment["title"]}' if comment["title"] else "")
     where = ""
@@ -854,8 +1093,11 @@ def summary_on_pr(summary, existing):
 
 def push(key, workdir, head, comments, token, summary=None, approve=False):
     """Post the comments as one review on the reviewed commit. Its text is the summary, if given, and the comments on
-    lines outside the diff. approve: the review also approves the PR at that commit."""
+    lines outside the diff. approve: the review also approves the PR at that commit. A follow-up of an earlier
+    thread of mine (its "reply_to") goes in that thread instead, which it reopens."""
     owner, name, number = split_key(key)
+    replies = [c for c in comments if c.get("reply_to")]
+    comments = [c for c in comments if not c.get("reply_to")]
     with open(os.path.join(workdir, "context", "diff.patch")) as f:
         lines = commentable_lines(f.read())
     inline = [c for c in comments if c["path"] and c["line"] in lines.get(c["path"], ())]
@@ -870,7 +1112,11 @@ def push(key, workdir, head, comments, token, summary=None, approve=False):
     body = "\n\n---\n\n".join(([summary] if summary else []) + [comment_text(c, location=True) for c in general])
     if body:
         review["body"] = body
-    api("POST", f"/repos/{owner}/{name}/pulls/{number}/reviews", token, review)
+    if review["comments"] or body or approve:  # GitHub refuses a comment review with nothing in it
+        api("POST", f"/repos/{owner}/{name}/pulls/{number}/reviews", token, review)
+    threads = pr_threads(key, token)[1] if replies else []
+    for c in replies:
+        reply_in_thread(key, c["reply_to"], comment_text(c), token, threads)
 
 
 def head_sha(key, token):

@@ -159,13 +159,13 @@ def test_set_model(app):
 
 def test_subagents_can_be_turned_off_but_not_every_check(app):
     *rest, last = m.copilot_review.CHECKERS
-    for agent in rest + ["prr-verify"]:
+    for agent in rest + ["prr-followup", "prr-verify"]:  # Follow-up isn't a check: it has nothing to do on a new PR
         assert app.set_agent(agent, False) is None
     assert m.review_agents(m.load_config()) == [last]
     assert app.set_agent(last, False) == "At least one check has to run."  # Verification would have nothing to do
     assert m.review_agents(m.load_config()) == [last]
     assert app.set_agent(rest[0], True) is None and app.set_agent(rest[0], True) is None
-    assert m.load_config()["copilot_agents_off"] == rest[1:] + ["prr-verify"]
+    assert m.load_config()["copilot_agents_off"] == rest[1:] + ["prr-followup", "prr-verify"]
 
 
 def test_a_window_taller_than_its_screen_shrinks_from_the_bottom(monkeypatch):

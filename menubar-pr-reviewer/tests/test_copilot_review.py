@@ -290,7 +290,7 @@ def test_existing_comments_mark_the_admins_and_their_approvals(monkeypatch):
         ],
     }
     monkeypatch.setattr(cr, "api_all", lambda path, token: pages[path])
-    existing = cr.existing_comments("acme/web#7", "t")
+    existing = cr.existing_comments("acme/web#7", "t", threads=[])
     assert [(c["author"], c.get("approved", False)) for c in existing] == [
         ("bob", False), ("Bob", True), ("carol", False)]
     text = cr.comments_markdown(existing, ["bob"])
@@ -328,7 +328,7 @@ def test_reviews_of_the_same_repo_can_prepare_at_once(tmp_path, monkeypatch):
         return "diff" if accept else {"base": {"ref": "master"}, "head": {"sha": head}}
 
     monkeypatch.setattr(cr, "api", api)
-    monkeypatch.setattr(cr, "existing_comments", lambda key, token: [])
+    monkeypatch.setattr(cr, "existing_comments", lambda key, token, threads=None: [])
     monkeypatch.setattr(cr, "pr_markdown", lambda key, pr, issues, admins: "")
     errors = []
 
@@ -377,7 +377,7 @@ def test_prepare_checks_out_the_head_while_the_pull_ref_lags_behind(tmp_path, mo
         return "diff" if accept else {"base": {"ref": "master"}, "head": {"sha": heads[path.rsplit("/", 1)[1]]}}
 
     monkeypatch.setattr(cr, "api", api)
-    monkeypatch.setattr(cr, "existing_comments", lambda key, token: [])
+    monkeypatch.setattr(cr, "existing_comments", lambda key, token, threads=None: [])
     monkeypatch.setattr(cr, "pr_markdown", lambda key, pr, issues, admins: "")
     assert cr.prepare("acme/web#1", str(tmp_path / "review1"), str(clones), None)["head"] == head
     assert run("rev-parse", "HEAD", cwd=tmp_path / "review1" / "checkout") == head
@@ -409,7 +409,7 @@ def test_the_checkout_has_no_symlinks(tmp_path, monkeypatch):
         return "diff" if accept else {"base": {"ref": "master"}, "head": {"sha": head}}
 
     monkeypatch.setattr(cr, "api", api)
-    monkeypatch.setattr(cr, "existing_comments", lambda key, token: [])
+    monkeypatch.setattr(cr, "existing_comments", lambda key, token, threads=None: [])
     monkeypatch.setattr(cr, "pr_markdown", lambda key, pr, issues, admins: "")
     cr.prepare("acme/web#1", str(tmp_path / "review1"), str(clones), None)
     link = tmp_path / "review1" / "checkout" / "link"
@@ -425,7 +425,10 @@ def test_the_prompt_leaves_out_the_subagents_that_are_off():
     assert "- `prr-code`:" in prompt and "- `prr-docs`:" in prompt
     assert "- `prr-acceptance`:" not in prompt and "- `prr-conventions`:" not in prompt
     assert "- `MUST-FIX`:" in prompt  # other lists stay whole
-    assert len(full.splitlines()) - len(prompt.splitlines()) == len(cr.CHECKERS) - 2
+    followed = cr.review_prompt("acme/web#1", "origin/main", ["prr-code", "prr-docs", "prr-followup", "prr-verify"])
+    assert len(full.splitlines()) - len(followed.splitlines()) == len(cr.CHECKERS) - 2
+    assert "prr-followup" in followed and "previous-comments.md" in followed and '"followups"' in followed
+    assert "prr-followup" not in prompt and "previous-comments" not in prompt and "followups" not in prompt
     assert "`verification`" in prompt or '"verification"' in prompt
 
     unverified = cr.review_prompt("acme/web#1", "origin/main", ["prr-code"])
@@ -439,7 +442,9 @@ def test_each_subagent_has_its_instructions_and_a_label_for_its_comments():
     for agent in cr.SUBAGENTS:
         with open(cr.os.path.join(cr.COPILOT_DIR, ".github", "agents", f"{agent}.agent.md")) as f:
             assert f"\nname: {agent}\n" in f.read()
-    assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.CHECKERS)
+    assert {f"prr-{source}" for source in pr_reviewer.ReviewWindow.SOURCES} == set(cr.FINDERS)
+    assert {f"prr-{source}" for source in pr_reviewer.agent_colors({})} == set(cr.FINDERS)
+    assert set(pr_reviewer.ReviewWindow.FOLLOWUPS) == set(cr.FOLLOWUP_VERDICTS) - {"no-request"} | {None}
     assert set(pr_reviewer.ReviewWindow.VERDICTS) == set(cr.VERDICTS) | {cr.CORRECTED_BY_CLAUDE}
     full = cr.review_prompt("acme/web#1", "origin/main")
     assert all(f"`{source}`" in full for source in pr_reviewer.ReviewWindow.SOURCES)
