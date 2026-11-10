@@ -6,7 +6,7 @@ Watches GitHub pull requests from the macOS menu bar (built with [rumps](https:/
 |---|---|
 | <img src="screenshots/labels.png" width="282" alt="LEDs with labels"> | <img src="screenshots/dots.png" width="113" alt="LEDs only"> |
 
-<img src="screenshots/menu.png" width="496" alt="Menu">
+<img src="screenshots/menu.png" width="432" alt="Menu">
 
 ## Features
 
@@ -15,7 +15,6 @@ Watches GitHub pull requests from the macOS menu bar (built with [rumps](https:/
 - **Watchlist**: **Add PR…** pre-fills a PR URL from the clipboard. **Remove** drops one PR, **Remove merged/closed** all finished ones at once.
 - **Labels**: a short name next to each LED, e.g. `auth`. Type it after the URL when adding the PR, change it with **Rename**. Turn off **Show labels** for dots only.
 - **PR details**: the menu lists each PR with its title, and its state on a second line. Click it to open the PR in the browser.
-- **Resolve**: a PR of yours with merge conflicts gets a **Resolve** button. It rebases the PR's branch onto the latest base branch, has [Claude Code](https://claude.com/claude-code) resolve the conflicts, and force-pushes with a lease. A banner says what Claude kept, or why it gave up; then nothing is pushed. "Yours" means opened by the account `gh` is logged in as. See [Resolve](#resolve).
 - **Notifications**: a banner in the top-right corner when a PR changes state, and when it gets a new unresolved review thread. Click it to open the PR in the browser. It goes away after 8 seconds (not while the mouse is on it) and isn't kept in Notification Center.
 - **Refresh**: checked every 60 seconds; **Refresh now** checks right away.
 - **Command line**: add, remove and list PRs from the terminal, also while the app runs, so Claude or a script can add PRs.
@@ -43,18 +42,6 @@ A banner is shown whenever a PR changes state, and when a PR gets a new unresolv
 - Polls every 60 s. All watched PRs are fetched in one GraphQL request. The menu shows when the next refresh is due.
 - The token comes from the GitHub CLI (`gh auth token`), so run `gh auth login` once. The token is never stored.
 - The watchlist lives in `~/Library/Application Support/menubar-pr-watchlist/config.json`. The app reloads it within a second when it changes on disk.
-
-## Resolve
-
-The button appears on open PRs that have conflicts and were opened by the `gh` login (GitHub's `viewerDidAuthor`), as long as their branch still exists. It needs Claude Code installed and signed in (`claude` on the `PATH`, or in `~/.local/bin`).
-
-- It works in its own bare clone of the repo, in `~/Library/Application Support/menubar-pr-watchlist/resolve/`, with a throwaway worktree per PR. Your own checkouts are left alone.
-- It fetches the base and the PR's branch, and rebases. Each time the rebase stops on conflicts, `claude -p` runs in the worktree to resolve that commit's files: it can read and edit files, and run plain `git status`, `diff`, `log`, `show`, `add`, `rm` and `checkout --ours/--theirs`. Nothing else: no commit, push, reset or abort, no network, no hooks, settings or MCP servers (not even the repo's own). The app checks that no conflict markers are left, stages the files and continues the rebase itself.
-- Before pushing it checks that the rebase finished, nothing is left uncommitted, the result is on top of the latest base, and no conflict markers were added.
-- It pushes with `--force-with-lease` against the commit it fetched, so a push made meanwhile (from another machine, say) isn't overwritten: Resolve fails instead.
-- Claude's prompt and output for each stop are in `resolve/logs/`, one file per PR, from its last Resolve. Commits keep their author; you become the committer, as with any rebase.
-
-Review the result before merging: Claude resolved the conflicts on its own, and nothing was built or tested.
 
 ## Usage
 
@@ -84,7 +71,7 @@ python3 -m venv .venv
 
 ## Tests
 
-The logic is covered by tests: how a PR's state is worked out, when its LED blinks, which banners are shown, and Resolve's rebase and push. They run on a scratch config, with GitHub stubbed; Resolve runs on local git repos, with Claude stubbed. The menu isn't; check it by hand.
+The logic is covered by tests: how a PR's state is worked out, when its LED blinks, and which banners are shown. They run on a scratch config, with GitHub stubbed. The menu isn't; check it by hand.
 
 ```sh
 .venv/bin/pip install -r requirements-dev.txt

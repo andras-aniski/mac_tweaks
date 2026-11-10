@@ -12,43 +12,28 @@ import urllib.request
 import webbrowser
 from functools import partial
 
-import objc
 import rumps
 from AppKit import (
     NSApplication,
     NSApplicationActivationPolicyAccessory,
     NSAttributedString,
-    NSBezelStyleRounded,
     NSBezierPath,
-    NSButton,
     NSColor,
-    NSControlSizeSmall,
     NSFont,
     NSFontAttributeName,
     NSGradient,
     NSImage,
-    NSImageView,
-    NSLineBreakByTruncatingTail,
     NSMenu,
     NSMenuItem,
     NSMutableAttributedString,
     NSPasteboard,
     NSPasteboardTypeString,
     NSTextAttachment,
-    NSTextField,
-    NSTrackingActiveAlways,
-    NSTrackingArea,
-    NSTrackingInVisibleRect,
-    NSTrackingMouseEnteredAndExited,
-    NSView,
-    NSViewMinXMargin,
-    NSViewWidthSizable,
 )
 from Foundation import NSMakePoint, NSMakeRect, NSMakeSize, NSRunLoop, NSRunLoopCommonModes
 from PyObjCTools import AppHelper
 
 import banner
-import resolve
 
 POLL_SECONDS = 60
 BLINK_SECONDS = 0.5
@@ -78,8 +63,7 @@ STATES = {
 # reviewThreads(first: 100) undercounts unresolved threads on PRs with more than 100 of them.
 PR_FRAGMENT = """
 fragment F on PullRequest {
-  title url state isDraft mergeable mergeStateStatus reviewDecision viewerDidAuthor
-  headRefName headRefOid baseRefName headRepository { nameWithOwner } baseRepository { nameWithOwner }
+  title url state isDraft mergeable mergeStateStatus reviewDecision
   reviewThreads(first: 100) { nodes { isResolved } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 }
@@ -118,145 +102,6 @@ def led_image(rgb, dim=False):
     image = NSImage.imageWithSize_flipped_drawingHandler_(NSMakeSize(LED_SIZE, LED_SIZE), False, draw)
     _led_cache[rgb, dim] = image
     return image
-
-
-# --- PR row ------------------------------------------------------------------
-
-ROW_HEIGHT = 40
-ROW_INSET = 5  # the hover highlight, like the native menu selection
-TEXT_X = 42  # where a native item with an image puts its text
-ROW_MIN_WIDTH = 320
-
-
-class PRRowView(NSView):
-    """A PR's menu row: LED, title, a second line, and an optional button on the right. Clicking anywhere else calls
-    on_open. Menu items with a view get no highlight or click handling from the menu, so this does both."""
-
-    @objc.python_method
-    def setup(self, on_open, on_button):
-        self.on_open, self.on_button = on_open, on_button
-        self.hover = False
-        self.setAutoresizingMask_(NSViewWidthSizable)
-
-        self.led = NSImageView.imageViewWithImage_(led_image(GRAY))
-        self.led.setFrame_(NSMakeRect(TEXT_X - 20, (ROW_HEIGHT - LED_SIZE) / 2, LED_SIZE, LED_SIZE))
-        self.addSubview_(self.led)
-
-        self.title_label = self._label(NSFont.menuFontOfSize_(0))
-        self.detail_label = self._label(NSFont.menuFontOfSize_(NSFont.smallSystemFontSize()))
-
-        self.button = NSButton.buttonWithTitle_target_action_("", self, "buttonClicked:")
-        self.button.setBezelStyle_(NSBezelStyleRounded)
-        self.button.setControlSize_(NSControlSizeSmall)
-        self.button.setFont_(NSFont.systemFontOfSize_(NSFont.smallSystemFontSize()))
-        self.button.setRefusesFirstResponder_(True)  # no focus ring when the menu opens
-        self.button.setAutoresizingMask_(NSViewMinXMargin)
-        self.button.setHidden_(True)
-        self.addSubview_(self.button)
-
-        options = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
-        self.addTrackingArea_(NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-            self.bounds(), options, self, None
-        ))
-
-    @objc.python_method
-    def _label(self, font):
-        label = NSTextField.labelWithString_("")
-        label.setFont_(font)
-        label.setLineBreakMode_(NSLineBreakByTruncatingTail)
-        label.setAutoresizingMask_(NSViewWidthSizable)
-        self.addSubview_(label)
-        return label
-
-    @objc.python_method
-    def fill(self, title, detail, led, button=None, enabled=True):
-        """button: the button's title, None for no button."""
-        self.title_label.setStringValue_(title)
-        self.detail_label.setStringValue_(detail)
-        self.led.setImage_(led)
-        self.button.setHidden_(button is None)
-        if button is not None and self.button.title() != button:
-            self.button.setTitle_(button)
-            self.button.sizeToFit()
-        self.button.setEnabled_(enabled)
-        self._layout()
-
-    @objc.python_method
-    def _layout(self):
-        """As wide as the text and the button need; a wider menu widens it."""
-        text = max(self.title_label.intrinsicContentSize().width, self.detail_label.intrinsicContentSize().width)
-        button = 0 if self.button.isHidden() else self.button.frame().size.width + 12
-        width = max(ROW_MIN_WIDTH, self.frame().size.width if self.superview() else 0, TEXT_X + text + button + 16 + 24)  # the menu gives views less than they ask for
-        self.setFrameSize_(NSMakeSize(width, ROW_HEIGHT))  # a menu follows its views' size, also while it's open
-        right = width - 14 - button
-        self.title_label.setFrame_(NSMakeRect(TEXT_X, 3, right - TEXT_X, 18))
-        self.detail_label.setFrame_(NSMakeRect(TEXT_X, 21, right - TEXT_X, 16))
-        size = self.button.frame().size
-        self.button.setFrameOrigin_(NSMakePoint(width - 14 - size.width, (ROW_HEIGHT - size.height) / 2))
-        self._color_text()
-
-    @objc.python_method
-    def _color_text(self):
-        selected = NSColor.selectedMenuItemTextColor()
-        self.title_label.setTextColor_(selected if self.hover else NSColor.labelColor())
-        self.detail_label.setTextColor_(selected if self.hover else NSColor.secondaryLabelColor())
-
-    @objc.python_method
-    def _set_hover(self, hover):
-        if hover != self.hover:
-            self.hover = hover
-            self._color_text()
-            self.setNeedsDisplay_(True)
-
-    def isFlipped(self):
-        return True
-
-    def viewDidMoveToWindow(self):
-        self._set_hover(False)  # the menu closed while hovered: no mouseExited
-
-    def drawRect_(self, rect):
-        if self.hover:
-            NSColor.selectedContentBackgroundColor().set()
-            bounds = self.bounds()
-            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                NSMakeRect(ROW_INSET, 0, bounds.size.width - 2 * ROW_INSET, bounds.size.height), 5, 5
-            ).fill()
-
-    def hitTest_(self, point):
-        # the labels would swallow clicks; the button keeps its own
-        hit = objc.super(PRRowView, self).hitTest_(point)
-        return hit if hit is None or isinstance(hit, NSButton) else self
-
-    def mouseEntered_(self, event):
-        self._set_hover(True)
-
-    def mouseExited_(self, event):
-        self._set_hover(False)
-
-    def mouseDown_(self, event):
-        pass  # claim the click, so mouseUp_ comes here
-
-    def mouseUp_(self, event):
-        item = self.enclosingMenuItem()
-        menu = item and item.menu()
-        if menu is not None:
-            menu.cancelTracking()
-        self._set_hover(False)
-        AppHelper.callAfter(self.on_open)
-
-    def buttonClicked_(self, sender):
-        # with the menu still open, and deferred: never rebuild the menu inside the button's own action
-        AppHelper.callAfter(self.on_button)
-
-
-def resolve_refs(pr):
-    """What Resolve needs to rebase the PR, or None if it can't: only a conflicting open PR of mine (the gh login's),
-    whose branch still exists."""
-    if not (pr["state"] == "OPEN" and pr["mergeable"] == "CONFLICTING" and pr.get("viewerDidAuthor")
-            and pr.get("headRepository")):
-        return None
-    return {"title": pr["title"], "head": pr["headRefName"], "base": pr["baseRefName"],
-            "head_repo": pr["headRepository"]["nameWithOwner"], "base_repo": pr["baseRepository"]["nameWithOwner"]}
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -357,11 +202,6 @@ def parse_pr(text):
     return {"owner": match.group(1), "repo": match.group(2), "number": number, "label": label}
 
 
-def work_dir():
-    """Where Resolve keeps its clones, worktrees and Claude's logs."""
-    return os.path.join(os.path.dirname(CONFIG_PATH), "resolve")
-
-
 def notify(title, message, url):
     """A banner of the app's own that opens url when clicked: clicking an osascript notification only opens Script
     Editor."""
@@ -433,9 +273,7 @@ class PRWatchlistApp(rumps.App):
         except ValueError:
             self.config = {"prs": [], "show_labels": True}
         self.config_mtime = config_mtime()
-        self.info = {}  # key -> {"state", "title", "url", "unresolved", "running", "head_sha", "resolve"}
-        self.resolving = set()  # keys of the PRs Resolve is working on
-        self.pushed = {}  # key -> the head Resolve pushed, while GitHub still computes its mergeability
+        self.info = {}  # key -> {"state", "title", "url", "unresolved", "running"}
         self.token = None
         self.busy = False
         self.error = None
@@ -505,7 +343,7 @@ class PRWatchlistApp(rumps.App):
         for p in self.prs:
             item = self.pr_items.get(pr_key(p))
             if item is not None:
-                item._menuitem.view().led.setImage_(self._led(p))
+                item._menuitem.setImage_(self._led(p))
 
     def poll(self, _=None):
         if self.busy or not self.prs:
@@ -546,13 +384,10 @@ class PRWatchlistApp(rumps.App):
         if pr is None:
             self.info[key] = {"state": "error", "title": "", "url": self._url(p), "unresolved": 0, "running": False}
             return
-        verdict = classify(pr)
-        state = verdict or (old["state"] if old else "pending")
-        if verdict is not None or pr.get("headRefOid") != self.pushed.get(key):
-            self.pushed.pop(key, None)  # GitHub has checked what Resolve pushed, or someone pushed since
+        state = classify(pr) or (old["state"] if old else "pending")
         unresolved = unresolved_count(pr)
         self.info[key] = {"state": state, "title": pr["title"], "url": pr["url"], "unresolved": unresolved,
-                          "running": checks_running(pr), "head_sha": pr.get("headRefOid"), "resolve": resolve_refs(pr)}
+                          "running": checks_running(pr)}
         if not old or old["state"] in ("pending", "error"):
             return
         if state != old["state"]:
@@ -619,13 +454,8 @@ class PRWatchlistApp(rumps.App):
         # rumps registers every MenuItem in a class-level dict and clear() doesn't drop them
         self._forget_items(self.menu)
         self.menu.clear()
-        self.pr_items = {}
-        for p in self.prs:
-            key = pr_key(p)
-            row = PRRowView.alloc().initWithFrame_(NSMakeRect(0, 0, ROW_MIN_WIDTH, ROW_HEIGHT))
-            row.setup(partial(self._open_pr, key), partial(self.resolve_pr, key))
-            self.pr_items[key] = item = rumps.MenuItem(key)  # placeholder title: rumps keys items by title
-            item._menuitem.setView_(row)
+        # placeholder titles: rumps keys items by title and skips duplicates
+        self.pr_items = {pr_key(p): rumps.MenuItem(pr_key(p)) for p in self.prs}
         items = list(self.pr_items.values())
         if items:
             items.append(None)
@@ -657,26 +487,20 @@ class PRWatchlistApp(rumps.App):
                 cls._forget_items(item)
 
     def _fill_pr_item(self, item, p):
-        key = pr_key(p)
-        info = self.info.get(key, {})
+        info = self.info.get(pr_key(p), {})
         state = self._state(p)
         detail = STATES[state][1]
         if state == "comments" and info.get("unresolved"):
             detail += f' ({info["unresolved"]})'
-        name = info.get("title") or key
+        name = info.get("title") or pr_key(p)
         if len(name) > 60:
             name = name[:59] + "…"
+        item.title = f'{p["label"]} — {name}'
+        item.set_callback(partial(self._open, info.get("url") or self._url(p)))
         if info.get("running"):
             detail += " · CI running"
-        button, enabled = None, True
-        if key in self.resolving:
-            detail += " · rebasing, Claude resolves the conflicts"
-            button, enabled = "Resolving…", False
-        elif key in self.pushed:
-            detail = "Rebased and pushed · GitHub is checking it"
-        elif info.get("resolve"):
-            button = "Resolve"
-        item._menuitem.view().fill(f'{p["label"]} — {name}', f"{key} · {detail}", self._led(p), button, enabled)
+        item._menuitem.setImage_(self._led(p))
+        item._menuitem.setSubtitle_(f"{pr_key(p)} · {detail}")
 
     def _render_status(self):
         if self.status_item is None:
@@ -695,43 +519,9 @@ class PRWatchlistApp(rumps.App):
 
     # actions
 
-    def _open_pr(self, key):
-        p = next((x for x in self.prs if pr_key(x) == key), None)
-        if p:
-            webbrowser.open(self.info.get(key, {}).get("url") or self._url(p))
-
-    def resolve_pr(self, key):
-        """Rebase my conflicting PR onto its base branch, let Claude resolve the conflicts, push with a lease."""
-        refs = self.info.get(key, {}).get("resolve")
-        if key in self.resolving or key in self.pushed or not refs:
-            return
-        self.resolving.add(key)
-        self._render()
-        threading.Thread(target=self._resolve_worker, args=(key, refs), daemon=True).start()
-
-    def _resolve_worker(self, key, refs):
-        try:
-            if not self.token:
-                self.token = gh_token()
-            summary, head = resolve.resolve(key, refs, self.token, work_dir())
-            AppHelper.callAfter(self._resolved, key, summary, head, None)
-        except Exception as e:
-            AppHelper.callAfter(self._resolved, key, None, None, str(e) or type(e).__name__)
-
-    def _resolved(self, key, summary, head, error):
-        self.resolving.discard(key)
-        p = next((x for x in self.prs if pr_key(x) == key), None)
-        if p is None:
-            return
-        url = self.info.get(key, {}).get("url") or self._url(p)
-        if error:
-            notify(f'{p["label"]}: couldn\'t resolve the conflicts', error, url)
-        else:
-            if head:
-                self.pushed[key] = head
-            notify(f'{p["label"]}: rebased and pushed', summary, url)
-        self.next_poll_at = 0
-        self._render()
+    @staticmethod
+    def _open(url, _):
+        webbrowser.open(url)
 
     def add_pr(self, _):
         clip = NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or ""

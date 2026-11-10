@@ -12,9 +12,8 @@ KEY = "acme/web#1"
 
 
 def make_pr(*, state="OPEN", checks=None, mergeable="MERGEABLE", merge_state="BLOCKED", unresolved=0,
-            decision=None, draft=False, mine=False, head="aaa111", head_repo="acme/web"):
-    """A PR as the GraphQL query returns it; checks is the status check rollup state, None for no checks.
-    mine: the gh login opened it. head_repo: None when the PR's branch is gone."""
+            decision=None, draft=False):
+    """A PR as the GraphQL query returns it; checks is the status check rollup state, None for no checks."""
     return {
         "title": "Add login",
         "url": "https://github.com/acme/web/pull/1",
@@ -23,12 +22,6 @@ def make_pr(*, state="OPEN", checks=None, mergeable="MERGEABLE", merge_state="BL
         "mergeable": mergeable,
         "mergeStateStatus": merge_state,
         "reviewDecision": decision,
-        "viewerDidAuthor": mine,
-        "headRefName": "login",
-        "headRefOid": head,
-        "baseRefName": "main",
-        "headRepository": head_repo and {"nameWithOwner": head_repo},
-        "baseRepository": {"nameWithOwner": "acme/web"},
         "reviewThreads": {"nodes": [{"isResolved": False}] * unresolved},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": checks and {"state": checks}}}]},
     }
