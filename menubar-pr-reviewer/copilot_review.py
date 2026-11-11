@@ -58,16 +58,25 @@ CORRECTED_BY_CLAUDE = "corrected_by_claude"  # in a verification from when I cou
 # Copilot only reads and reports: the app posts the comments, after you've seen them. The PR's description and
 # comments are written by others, so it gets an allowlist rather than --allow-all-tools: read-only shell commands,
 # and writing its result file. Reading files inside the checkout and the --add-dir folders needs no permission.
+# Not git grep (-O runs a pager of the caller's choice) or rg (--pre runs a preprocessor): Copilot's own grep and
+# glob tools search. Not sort or uniq either: they can write files (sort -o, uniq in out).
 ALLOWED_SHELL = [
-    "git diff", "git log", "git show", "git blame", "git grep", "git status",
-    "cd", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "sort", "uniq", "diff",
+    "git diff", "git log", "git show", "git blame", "git status",
+    "cd", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "diff",
 ]
+# what a run could leave in the review folder, its working directory, for the next run there to load
+PLANTED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github", ".mcp.json", ".vscode", ".copilot", ".claude", ".agents"]
+# Git settings for every git command Copilot runs, from the environment, which outranks a repo's own config. A
+# folder in the PR shaped like a git dir would otherwise be a repo of its own, whose config runs a program of its
+# choice (core.fsmonitor on git status, diff.external on git diff) when Copilot is talked into cd-ing into it.
+GIT_HARDENING = {"safe.bareRepository": "explicit", "core.fsmonitor": "false"}
 EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]  # --reasoning-effort
 CONTEXTS = ["default", "long_context"]  # --context: the context window tier
 # a backstop: deny rules win over allow rules
 DENIED_TOOLS = ["shell(gh)", "shell(git push)", "shell(git fetch)", "shell(curl)", "shell(wget)", "url"]
 # The Jira tickets a PR names are read with the Atlassian MCP server from ~/.copilot/mcp-config.json, signed in as
-# me. Copilot runs read-only MCP tools without asking; the ones that write are denied by name, as a backstop.
+# me: its two read tools are allowed, the ones that write are denied by name, as a backstop. The other MCP servers
+# there are turned off for reviews.
 ATLASSIAN_READ_TOOLS = ["getJiraIssue", "getAccessibleAtlassianResources"]
 ATLASSIAN_WRITE_TOOLS = [
     "addCommentToJiraIssue", "addWorklogToJiraIssue", "createIssueLink", "createJiraIssue", "editJiraIssue",
@@ -160,12 +169,12 @@ def api(method, path, token, body=None, accept="application/vnd.github+json"):
         method=method,
         data=None if body is None else json.dumps(body).encode(),
         headers={
-            "Authorization": f"bearer {token}",
             "Accept": accept,
             "Content-Type": "application/json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
+    req.add_unredirected_header("Authorization", f"bearer {token}")  # not to wherever a redirect points
     # a POST that lost its response may have been applied: posting a review twice is worse than failing
     data = read_url(req, timeout=30, retry=method == "GET" or path == "/graphql")
     return data.decode() if "diff" in accept else json.loads(data or b"null")
@@ -226,16 +235,21 @@ mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { is
 """
 
 
-def reply_in_thread(key, url, body, token, threads=None):
+def reply_in_thread(key, url, body, token, threads=None, me=None):
     """Reopen the thread my earlier comment at url started: unresolve it, if it's resolved, then post body as a reply
     in it, which notifies the author. Unresolving first, so a retry after a failed reply doesn't reply twice.
-    threads: pr_threads()'s, fetched if not given."""
+    threads, me: pr_threads()'s, fetched if not given. Only a thread I started: the url may come from a file a
+    sandboxed run could rewrite."""
     owner, name, number = split_key(key)
     if threads is None:
-        threads = pr_threads(key, token)[1]
+        me, threads = pr_threads(key, token)
     thread = next((t for t in threads if t["comments"][0]["url"] == url), None)
     if thread is None:
         raise RuntimeError("The earlier comment's thread isn't on the PR any more.")
+    if not me:
+        raise RuntimeError("Couldn't tell who's signed in to GitHub, so not replying in an earlier thread.")
+    if thread["comments"][0]["author"].lower() != me.lower():
+        raise RuntimeError(f"Not replying in {url}: {thread['comments'][0]['author']} started that thread, not you.")
     if thread["resolved"]:
         data = api("POST", "/graphql", token, {"query": UNRESOLVE, "variables": {"id": thread["node_id"]}})
         if (data or {}).get("errors"):
@@ -254,8 +268,8 @@ def comment_on_pr(key, body, token):
 
 
 def existing_comments(key, token, threads=None):
-    """Every comment on the PR, by anyone: [{"author", "path", "line", "body", "url", "at"}]; path is None for general
-    ones, at is when it was posted (ISO 8601, "" when unknown). Approvals are in it too, with or without a text, marked "approved": True; the comments of resolved threads
+    """Every comment on the PR, by anyone: [{"author", "path", "line", "body", "url", "at", "outdated"}]; path is None
+    for general ones, line is the original one for an outdated comment, at is when it was posted (ISO 8601, "" when unknown). Approvals are in it too, with or without a text, marked "approved": True; the comments of resolved threads
     are marked "resolved": True. threads: pr_threads()'s, fetched if not given."""
     owner, name, number = split_key(key)
     base = f"/repos/{owner}/{name}"
@@ -268,7 +282,8 @@ def existing_comments(key, token, threads=None):
 
     comments = [
         {"author": login(c), "path": c["path"], "line": c.get("line") or c.get("original_line"), "body": c["body"],
-         "url": c.get("html_url"), "at": c.get("created_at") or "", **({"resolved": True} if c.get("id") in resolved else {})}
+         "url": c.get("html_url"), "at": c.get("created_at") or "", "outdated": c.get("line") is None,
+         **({"resolved": True} if c.get("id") in resolved else {})}
         for c in api_all(f"{base}/pulls/{number}/comments", token)
     ]
     comments += [
@@ -374,7 +389,8 @@ def pr_markdown(key, pr, issues, admins=()):
         f'# {pr["title"]}\n\n{key} by {author}' + (" (admin)" if is_admin(author, admins) else "")
         + f': {pr["html_url"]}\n'
         + (f'Repo admins (tech lead and architects): {", ".join(admins)}\n' if admins else "")
-        + f'Base branch: {pr["base"]["ref"]} · head commit: {pr["head"]["sha"]}\n\n## Description\n\n'
+        + f'Base branch: {pr["base"]["ref"]} · head branch: {pr["head"].get("ref") or "?"} · '
+        f'head commit: {pr["head"]["sha"]}\n\n## Description\n\n'
         f'{pr.get("body") or "(no description)"}\n'
     ]
     for issue in issues:
@@ -399,23 +415,45 @@ def _normalize(text):
     return re.sub(r"\s+", " ", text or "").strip().lower()
 
 
+LINE_SLACK = 5  # lines shift with new commits: the same text this close is the same comment
+
+
 def already_on_pr(comment, existing):
-    """True if an existing comment says (nearly) the same at the same place. Copilot already drops the ones that
-    say it in other words; this catches the ones posted since the review, e.g. by an earlier push. A comment in a
-    resolved thread doesn't count against a follow-up: it raises one again on purpose, as it was resolved without a
-    fix."""
+    """True if an existing comment says (nearly) the same at the same place: in the review's text, or on the same
+    file within LINE_SLACK lines (anywhere in it, for an outdated one, whose line is from an older version). Copilot
+    already drops the ones that say it in other words; this catches the ones posted since the review, e.g. by an
+    earlier push. A review's text is compared part by part too, as push() joins the summary and the comments on
+    lines outside the diff. A reply in an earlier thread of mine is looked for wherever that thread is. A comment in
+    a resolved thread doesn't count against a follow-up: it raises one again on purpose, as it was resolved without
+    a fix."""
     texts = {_normalize(comment["body"])} | {_normalize(comment_text(comment, location, domain))  # domain: as posted
                                              for location in (False, True) for domain in (True, False)}  # before it
     followup = "followup" in sources(comment)
     for e in existing:
         if followup and e.get("resolved"):
             continue
-        if comment["path"] and e["path"] not in (None, comment["path"]):
-            continue
-        other = _normalize(e["body"])
-        if any(difflib.SequenceMatcher(None, text, other).ratio() >= 0.85 for text in texts):
+        if comment["path"] and not comment.get("reply_to"):
+            if e["path"] not in (None, comment["path"]):
+                continue
+            if e["path"] and comment["line"] and e["line"] and not e.get("outdated") \
+                    and abs(e["line"] - comment["line"]) > LINE_SLACK:
+                continue
+        others = {_normalize(e["body"])} | ({_normalize(p) for p in parts(e["body"])} if e["path"] is None else set())
+        if any(difflib.SequenceMatcher(None, text, other).ratio() >= 0.85 for text in texts for other in others):
             return True
     return False
+
+
+def diff_path(row):
+    """The new version's path in a diff's "+++ " row; None for /dev/null. Git ends a path that has a space with a
+    tab, and quotes one with other characters C-style: "b/caf\\303\\251.ts"."""
+    path = row[4:].rstrip("\t")
+    if path.startswith('"') and path.endswith('"') and len(path) > 1:
+        try:
+            path = path[1:-1].encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
+        except (UnicodeError, ValueError):
+            return None
+    return path[2:] if path.startswith("b/") else None
 
 
 def commentable_lines(diff):
@@ -423,7 +461,7 @@ def commentable_lines(diff):
     lines, path, right = {}, None, None
     for row in diff.splitlines():
         if row.startswith("+++ "):
-            path = row[6:] if row.startswith("+++ b/") else None
+            path = diff_path(row)
             right = None
         elif row.startswith("@@"):
             match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", row)
@@ -461,7 +499,7 @@ def diff_excerpt(diff, path, line, before=6, after=3):
             hunk = []
             continue
         if row.startswith("+++ "):
-            current = row[6:] if row.startswith("+++ b/") else None
+            current = diff_path(row)
         elif match := re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", row):
             old_left, right, new_left = int(match.group(1) or 1), int(match.group(2)), int(match.group(3) or 1)
     return None
@@ -563,11 +601,85 @@ def prepare(key, workdir, clones_dir, token, admins=()):
         git(["fetch", "--force", "--no-tags", "origin"] + refs, cwd=checkout)
     # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
     git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
-    return {"head": head, "base": f"origin/{base}", "previous": actionable(previous)}
+    seal(checkout)
+    # earlier: the app's own copy of my earlier comments, kept outside the folder Copilot can write in
+    return {"head": head, "base": f"origin/{base}", "previous": actionable(previous), "earlier": previous}
+
+
+def seal(checkout):
+    """Once the PR's code is checked out, before Copilot or Claude reads it: no folder in it is a repository of its
+    own (unrepo), and its .git is read-only. Copilot's allowed git commands can write a file (git log --output=), and
+    a .git/config, or a .git/commondir pointing at the PR's files, of the PR's choice would run a program on the
+    next git diff (diff.external, textconv, ...). Reading git needs no write: an index refresh is skipped."""
+    unrepo(checkout)
+    git_dir = os.path.join(checkout, ".git")
+    os.chmod(os.path.join(git_dir, "config"), 0o444)
+    os.chmod(git_dir, 0o555)
+
+
+def rmtree(path):
+    """shutil.rmtree, also through a sealed checkout's read-only .git; other errors are ignored, as with
+    ignore_errors."""
+    def writable(func, failed, exc):
+        if isinstance(exc, PermissionError) and not os.path.islink(os.path.dirname(failed)):
+            try:
+                os.chmod(os.path.dirname(failed), 0o755)
+                func(failed)
+            except OSError:
+                pass
+    shutil.rmtree(path, onexc=writable)
+
+
+def unrepo(checkout):
+    """Take HEAD out of every folder in the PR's files that git would take for a repository of its own (HEAD, objects
+    and refs), so no git run inside it reads that folder's config, whatever git's settings. Returns their paths."""
+    found = []
+    for folder, dirs, files in os.walk(checkout):
+        if folder == checkout:
+            dirs[:] = [d for d in dirs if d != ".git"]
+        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+            os.remove(os.path.join(folder, "HEAD"))
+            found.append(os.path.relpath(folder, checkout))
+    return found
+
+
+def remove_planted(workdir):
+    """Instructions an earlier run in the review folder may have written there for the next one to load, Copilot's
+    or Claude's, which both run in it."""
+    for planted in PLANTED:
+        remove(os.path.join(workdir, planted))
+
+
+def remove(path):
+    """Remove a file, a folder or a symlink; a symlink is removed, never followed."""
+    if os.path.islink(path) or os.path.isfile(path):
+        os.remove(path)
+    elif os.path.isdir(path):
+        rmtree(path)
+
+
+def inside(path, folder):
+    """Whether path, symlinks resolved, is folder or inside it."""
+    real = os.path.realpath(folder)
+    return os.path.commonpath([os.path.realpath(path), real]) == real
+
+
+def git_env(env):
+    """env with GIT_HARDENING added to what git reads from the environment. Both ways, as Copilot may set
+    GIT_CONFIG_COUNT for its own git settings, which replaces ours there."""
+    env = dict(env)
+    count = int(env.get("GIT_CONFIG_COUNT") or 0) if str(env.get("GIT_CONFIG_COUNT") or "0").isdigit() else 0
+    for i, (k, v) in enumerate(GIT_HARDENING.items(), start=count):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    env["GIT_CONFIG_COUNT"] = str(count + len(GIT_HARDENING))
+    params = " ".join(f"'{k}'='{v}'" for k, v in GIT_HARDENING.items())
+    env["GIT_CONFIG_PARAMETERS"] = f'{env["GIT_CONFIG_PARAMETERS"]} {params}' if env.get("GIT_CONFIG_PARAMETERS") \
+        else params
+    return env
 
 
 def remove_checkout(workdir):
-    shutil.rmtree(os.path.join(workdir, "checkout"), ignore_errors=True)
+    remove(os.path.join(workdir, "checkout"))
 
 
 def review_prompt(key, base, agents=None):
@@ -604,15 +716,35 @@ def start(key, workdir, session_id, base, model=None, effort=None, context=None,
 def launch(prompt, workdir, files, session_id, name, output, model=None, effort=None, context=None,
            max_ai_credits=None):
     """Run Copilot headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
-    log (copilot.log), usage.json and transcript (session.md). output: the one file it may write."""
+    log (copilot.log), usage.json and transcript (session.md), and its own copy of the agents. output: the one file
+    it may write."""
     copilot = find_copilot()
     if not copilot:
         raise RuntimeError("Copilot CLI not found; install it with `brew install copilot-cli`")
+    # The sandbox can write in the review folder, so an earlier run may have left a symlink where this one's files
+    # go, for the app, which isn't sandboxed, to delete or write through: those are removed, never followed.
+    if files != workdir:
+        parent = os.path.dirname(files)
+        if os.path.islink(parent):
+            os.remove(parent)
+        if os.path.islink(files):
+            os.remove(files)
     os.makedirs(files, exist_ok=True)
+    if not inside(files, workdir):
+        raise RuntimeError(f"{files} isn't inside the review folder.")
+    for written in ("copilot", "copilot.log", "usage.json", "session.md"):  # here by the app or by Copilot
+        if os.path.islink(os.path.join(files, written)):
+            os.remove(os.path.join(files, written))
+    # The sandbox can write in the folders it's given: each run gets a copy of the agents, so nothing a run writes
+    # reaches the next one, and the app reads its prompts from the original.
+    agents = os.path.join(files, "copilot")
+    remove(agents)
+    shutil.copytree(COPILOT_DIR, agents, ignore=shutil.ignore_patterns("__pycache__"))
+    remove_planted(workdir)
     cmd = [
         copilot, "-p", prompt,
         "--no-ask-user", "--disable-builtin-mcps", "--sandbox", "--disallow-temp-dir",
-        "--add-dir", COPILOT_DIR,
+        "--add-dir", agents,
         "--session-id", session_id, "--name", name,
         "--output-format", "json",
         "--usage-output-file", os.path.join(files, "usage.json"),
@@ -625,6 +757,9 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
     if server:
         cmd += [f"--allow-tool={server}({tool})" for tool in ATLASSIAN_READ_TOOLS]
         cmd += [f"--deny-tool={server}({tool})" for tool in ATLASSIAN_WRITE_TOOLS]
+    for other in mcp_servers():  # e.g. a GitHub, fetch or browser server: no web or GitHub access
+        if other != server:
+            cmd += ["--disable-mcp-server", other]
     if model:
         cmd += ["--model", model]
     if effort:
@@ -634,22 +769,28 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
     if max_ai_credits:
         cmd += ["--max-ai-credits", str(max_ai_credits)]
     # COPILOT_ALLOW_ALL would approve every tool, and "true" would also trust the checkout's hooks and MCP servers
-    env = {k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"}
-    # The review folder is the working directory: the sandbox only reads there. It isn't the checkout either, so
-    # Copilot doesn't load the PR's own instructions, agents or hooks. Copilot gets its own copy of the log file.
-    with open(os.path.join(files, "copilot.log"), "w") as log:
+    env = git_env({k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"})
+    # The review folder is the working directory: the sandbox can read and write there, and in the agents' copy. It
+    # isn't the checkout, so Copilot doesn't load the PR's own instructions, agents or hooks. Copilot gets its own
+    # copy of the log file.
+    with open_new(os.path.join(files, "copilot.log")) as log:
         return subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def atlassian_server(path=None):
-    """The name of the Atlassian MCP server in Copilot's config, or None when there's none."""
+def mcp_servers(path=None):
+    """{name: server} of the MCP servers in Copilot's config; {} when it can't be read."""
     try:
         with open(path or MCP_CONFIG) as f:
-            servers = json.load(f).get("mcpServers") or {}
+            servers = json.load(f).get("mcpServers")
     except (OSError, ValueError, AttributeError):
-        return None
-    return next((name for name, server in servers.items()
+        return {}
+    return servers if isinstance(servers, dict) else {}
+
+
+def atlassian_server(path=None):
+    """The name of the Atlassian MCP server in Copilot's config, or None when there's none."""
+    return next((name for name, server in mcp_servers(path).items()
                  if isinstance(server, dict) and re.match(r"https://([\w-]+\.)*atlassian\.com/",
                                                           str(server.get("url") or ""))), None)
 
@@ -667,7 +808,9 @@ def mcp_status(workdir, server):
                     event = json.loads(line)
                 except ValueError:
                     continue
-                data = event.get("data") or {}
+                if not isinstance(event, dict):
+                    continue
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
                 if event.get("type") == "session.mcp_server_status_changed" and data.get("serverName") == server:
                     status = data.get("status")
     except FileNotFoundError:
@@ -741,17 +884,20 @@ def followups(value):
     return found
 
 
-def note_followups(workdir, result):
-    """Join the follow-up's verdicts with my earlier comments in context/previous-comments.json, so the result says
-    on its own what each was, wherever it's shown: each earlier comment gets an entry, with verdict None when the
-    follow-up gave it none. A comment that raises an earlier thread of mine again gets its link as "reply_to", so it
-    goes in that thread. Returns whether it changed anything."""
-    if any("kind" in f for f in result["followups"]):
-        return False  # joined already
-    try:
-        with open(os.path.join(workdir, "context", "previous-comments.json")) as f:
-            previous = json.load(f)
-    except (OSError, ValueError):
+def note_followups(workdir, result, previous=None):
+    """Join the follow-up's verdicts with my earlier comments, so the result says on its own what each was, wherever
+    it's shown: each earlier comment gets an entry, with verdict None when the follow-up gave it none. A comment that
+    raises an earlier thread of mine again gets its link as "reply_to", so it goes in that thread. Only on Copilot's
+    result as it wrote it, once: what it says about the comments beyond their verdicts (their kind, link, ...) is
+    replaced by what the app knows. previous: prepare()'s "earlier", the app's copy; else
+    context/previous-comments.json, which the run could have rewritten. Returns whether it changed anything."""
+    if previous is None:
+        try:
+            with open(os.path.join(workdir, "context", "previous-comments.json")) as f:
+                previous = json.load(f)
+        except (OSError, ValueError):
+            return False
+    if not isinstance(previous, list):
         return False
     verdicts = {f["id"]: f for f in result["followups"]}
     result["followups"] = [
@@ -762,9 +908,22 @@ def note_followups(workdir, result):
     ]
     threads = {f["id"]: f["url"] for f in result["followups"] if f["kind"] == "thread" and f["url"]}
     for c in result["comments"]:
-        if c.get("followup") in threads:
-            c["reply_to"] = threads[c["followup"]]
+        c["reply_to"] = threads.get(c.get("followup"))
     return bool(result["followups"])
+
+
+def untrusted(result):
+    """Drop what only the app may say from Copilot's result as it wrote it: the threads its comments reply in, and
+    what the follow-up's entries say beyond their verdicts. note_followups() puts back the ones it knows. Returns
+    whether it changed anything."""
+    changed = False
+    for c in result["comments"]:
+        changed |= c["reply_to"] is not None
+        c["reply_to"] = None
+    plain = [{k: f[k] for k in ("id", "verdict", "reason")} for f in result["followups"]]
+    changed |= plain != result["followups"]
+    result["followups"] = plain
+    return changed
 
 
 def followup_counts(result):
@@ -800,7 +959,9 @@ def start_recheck(key, workdir, cid, session_id, comment, concerns, model=None, 
     """Have Copilot's verifier check one comment again, against Claude's concerns about it. Needs the checkout.
     Its verdict goes to recheck_dir()/verdict.json; returns the Popen."""
     files = recheck_dir(workdir, cid)
-    shutil.rmtree(files, ignore_errors=True)  # an earlier re-check's
+    if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
+        os.remove(os.path.dirname(files))
+    remove(files)  # an earlier re-check's
     output = os.path.join(files, "verdict.json")
     return launch(recheck_prompt(key, comment, concerns, os.path.relpath(output, workdir)), workdir, files,
                   session_id, f"Re-check {key}", output, model, effort, context)
@@ -854,13 +1015,45 @@ def apply_recheck(result, cid, outcome):
 
 
 def stop(pid):
+    if not pid:
+        return  # see started_as()
     try:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         pass
 
 
+def started_as(pid, marker):
+    """Whether pid is still the process the app started: its command line has marker, e.g. the run's session id.
+    After a restart, a pid of a run that ended meanwhile may be another process's."""
+    if not pid or not marker:
+        return False
+    try:
+        out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True  # can't tell: as before
+    return marker in out.stdout
+
+
+def start_time(pid):
+    """When pid started, as ps says it: with the pid, it names one process, as no two have both. None if unknown."""
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def started_then(pid, started):
+    """Whether pid is still the process that start_time() said started then. For a run whose command line has
+    nothing of its own to tell it by, e.g. Claude's."""
+    return bool(pid and started) and start_time(pid) == started  # when ps can't say, not ours: never signalled
+
+
 def alive(pid):
+    if not pid:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -896,14 +1089,37 @@ def read_result(workdir):
         raise RuntimeError(f"{text}\n\nLog: {workdir}/copilot.log") from None
     except ValueError as e:
         raise RuntimeError(f"Copilot wrote an invalid result.json: {e}") from None
+    if not isinstance(result, dict):
+        raise RuntimeError("Copilot wrote an invalid result.json: it isn't a JSON object")
+
+    def listed(name):
+        return result.get(name) if isinstance(result.get(name), list) else []
+
+    def number(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    raw = [(i, c) for i, c in enumerate(listed("comments"))
+           if isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].strip()]
+    # an id stays the comment's for good, so no two may share one: Copilot's own, while it's unused, else its place
+    # in the list, else the next free number
+    taken = {c["id"] for _, c in raw if number(c.get("id"))}
+    ids, used = {}, set()
+    for i, c in raw:
+        if number(c.get("id")) and c["id"] not in used:
+            ids[i] = c["id"]
+            used.add(c["id"])
+    for i, c in raw:
+        if i not in ids:
+            free = i if i not in used and i not in taken else next(n for n in range(len(raw) + len(used) + 1)
+                                                                   if n not in used and n not in taken)
+            ids[i] = free
+            used.add(free)
     comments = []
-    for i, c in enumerate(result.get("comments") or []):
-        if not (isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].strip()):
-            continue
+    for i, c in raw:
         path = c.get("path") if isinstance(c.get("path"), str) and c.get("path") else None
-        line = c.get("line") if isinstance(c.get("line"), int) and path else None
+        line = c.get("line") if number(c.get("line")) and c["line"] > 0 and path else None
         comments.append({
-            "id": c["id"] if isinstance(c.get("id"), int) and not isinstance(c["id"], bool) else i,
+            "id": ids[i],
             "severity": severity(c.get("severity")),
             "title": str(c.get("title") or "").strip(),
             "path": path,
@@ -921,7 +1137,7 @@ def read_result(workdir):
     comments.sort(key=lambda c: SEVERITIES.index(c["severity"]))  # stable: Copilot's order within a level
     rejected = [{"title": str(r.get("title") or "").strip(), "source": str(r.get("source") or ""),
                  "sources": sources(r), "reason": str(r.get("reason") or "").strip()}
-                for r in result.get("rejected") or [] if isinstance(r, dict)]
+                for r in listed("rejected") if isinstance(r, dict)]
     return {"summary": str(result.get("summary") or ""), "summary_edited": result.get("summary_edited") is True,
             "comments": comments, "rejected": [r for r in rejected if r["title"] or r["reason"]],
             "tickets": tickets(result.get("tickets")), "followups": followups(result.get("followups"))}
@@ -959,15 +1175,43 @@ def signed_off(result):
 def save_result(workdir, result):
     """Write the result back as read_result reads it, e.g. once I edited its comments."""
     path = os.path.join(workdir, "result.json")
-    with open(path + ".tmp", "w") as f:
+    with open_new(path + ".tmp") as f:
         json.dump(result, f, indent=2)
-    os.replace(path + ".tmp", path)
+    os.replace(path + ".tmp", path)  # a rename: a symlink at path is replaced, not followed
+
+
+def open_new(path):
+    """open(path, "w") for a file in a folder a sandboxed run can write in: what's there goes, and the file is
+    created anew, never through a symlink left there, even one made in between."""
+    if os.path.lexists(path):
+        remove(path)
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w")
 
 
 def severity(value):
     """One of SEVERITIES; anything unrecognised becomes CONSIDER, so nothing is overstated."""
     text = re.sub(r"[^A-Z]", "", str(value or "").upper())
     return SEVERITY_ALIASES.get(text, "CONSIDER")
+
+
+# @login or @org/team, not in an email address, a URL or a word
+MENTION_RE = re.compile(r"(?<![\w`./@-])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[\w-]*[A-Za-z0-9])?)?)"
+                        r"(?![\w@/-])")
+
+
+def defang_mentions(text):
+    """Put each @-mention in code, outside code blocks and spans, so posting the text notifies nobody: the PR's
+    text can ask Copilot to tag someone."""
+    out, fenced = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        if fenced or line.lstrip().startswith(("```", "~~~")):
+            out.append(line)
+            continue
+        pieces = re.split(r"(`+[^`]*`+)", line)  # the code spans at the odd places
+        out.append("".join(p if i % 2 else MENTION_RE.sub(r"`@\1`", p) for i, p in enumerate(pieces)))
+    return "\n".join(out)
 
 
 def comment_text(comment, location=False, domain=True):
@@ -980,7 +1224,7 @@ def comment_text(comment, location=False, domain=True):
     where = ""
     if location and comment["path"]:
         where = f'`{comment["path"]}' + (f':{comment["line"]}' if comment["line"] else "") + "`\n\n"
-    return f'{heading}\n\n{where}{comment["body"]}'
+    return defang_mentions(f'{heading}\n\n{where}{comment["body"]}')
 
 
 def why_no_result(workdir):
@@ -997,12 +1241,14 @@ def why_no_result(workdir):
                     if line.startswith("Error: "):
                         printed.append(line[len("Error: "):].strip())
                     continue
-                data = event.get("data") or {}
-                if event.get("type") == "session.error" and data.get("message"):
+                if not isinstance(event, dict):
+                    continue
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                if event.get("type") == "session.error" and isinstance(data.get("message"), str):
                     error = data["message"].strip()
                     if data.get("errorCode") == "ai_credit_soft_cap_exhausted":
                         error += ' The cap per review is "copilot_max_ai_credits" in the config.'
-                elif event.get("type") == "assistant.message" and data.get("content") and not (
+                elif event.get("type") == "assistant.message" and isinstance(data.get("content"), str) and not (
                         data.get("parentToolCallId") or event.get("agentId")):
                     said = data["content"].strip()
     except FileNotFoundError:
@@ -1016,9 +1262,11 @@ def _events(session_id):
         with open(path, errors="ignore") as f:
             for line in f:
                 try:
-                    yield json.loads(line)
+                    event = json.loads(line)
                 except ValueError:
                     continue
+                if isinstance(event, dict):
+                    yield event
     except FileNotFoundError:
         return
 
@@ -1027,8 +1275,10 @@ def credits_so_far(session_id):
     """AI credits used by a running session, from its latest usage checkpoint; None before the first one."""
     total = None
     for e in _events(session_id):
-        if e.get("type") == "session.usage_checkpoint":
-            total = (e.get("data") or {}).get("totalNanoAiu", total)
+        data = e.get("data")
+        if e.get("type") == "session.usage_checkpoint" and isinstance(data, dict) \
+                and isinstance(data.get("totalNanoAiu"), (int, float)):
+            total = data["totalNanoAiu"]
     return None if total is None else total / NANO_AIU
 
 
@@ -1086,7 +1336,7 @@ def to_push(key, comments, token, summary=None):
 
 def summary_on_pr(summary, existing):
     """True if a review's text already has the summary (it's posted at the top of it)."""
-    text = _normalize(summary)
+    text = _normalize(defang_mentions(summary))
     return any(text in _normalize(e["body"]) or difflib.SequenceMatcher(None, text, _normalize(e["body"])).ratio() >= 0.85
                for e in existing if e["path"] is None)
 
@@ -1094,10 +1344,16 @@ def summary_on_pr(summary, existing):
 def push(key, workdir, head, comments, token, summary=None, approve=False):
     """Post the comments as one review on the reviewed commit. Its text is the summary, if given, and the comments on
     lines outside the diff. approve: the review also approves the PR at that commit. A follow-up of an earlier
-    thread of mine (its "reply_to") goes in that thread instead, which it reopens."""
+    thread of mine (its "reply_to") goes in that thread instead, which it reopens. @-mentions are put in code, so
+    nobody is notified."""
     owner, name, number = split_key(key)
     replies = [c for c in comments if c.get("reply_to")]
     comments = [c for c in comments if not c.get("reply_to")]
+    # The replies first and the review last, so a failure leaves no review posted: pushing again posts it once,
+    # with its approval, and to_push() leaves out the replies already posted.
+    me, threads = pr_threads(key, token) if replies else (None, [])
+    for c in replies:
+        reply_in_thread(key, c["reply_to"], comment_text(c), token, threads, me)
     with open(os.path.join(workdir, "context", "diff.patch")) as f:
         lines = commentable_lines(f.read())
     inline = [c for c in comments if c["path"] and c["line"] in lines.get(c["path"], ())]
@@ -1109,14 +1365,12 @@ def push(key, workdir, head, comments, token, summary=None, approve=False):
             {"path": c["path"], "line": c["line"], "side": "RIGHT", "body": comment_text(c)} for c in inline
         ],
     }
-    body = "\n\n---\n\n".join(([summary] if summary else []) + [comment_text(c, location=True) for c in general])
+    body = "\n\n---\n\n".join(([defang_mentions(summary)] if summary else [])
+                              + [comment_text(c, location=True) for c in general])
     if body:
         review["body"] = body
     if review["comments"] or body or approve:  # GitHub refuses a comment review with nothing in it
         api("POST", f"/repos/{owner}/{name}/pulls/{number}/reviews", token, review)
-    threads = pr_threads(key, token)[1] if replies else []
-    for c in replies:
-        reply_in_thread(key, c["reply_to"], comment_text(c), token, threads)
 
 
 def head_sha(key, token):

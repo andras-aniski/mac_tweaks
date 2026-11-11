@@ -148,7 +148,7 @@ def test_its_approve_asks_about_new_commits(app, github, alerts, monkeypatch):
     found_nothing(app, 1)
     press_review(app, key(1))
     assert alerts == [f"Approve {key(1)}?", f"{key(1)} has new commits since this review"]
-    assert github["approve"] == [(key(1), None)]
+    assert github["approve"] == [(key(1), "newer")]  # the commit the alert named
 
 
 def test_its_approve_says_why_it_failed(app, github, alerts, monkeypatch):

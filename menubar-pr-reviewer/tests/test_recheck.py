@@ -39,7 +39,7 @@ def review(app, monkeypatch):
     with open(os.path.join(workdir, "result.json"), "w") as f:
         json.dump({"summary": "S", "comments": COMMENTS}, f)
     monkeypatch.setattr(claude_explain, "acquire_checkout", lambda *args: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args: None)
+    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args, **kwargs: None)
     monkeypatch.setattr(claude_explain, "start", lambda *args, **kwargs: FakeProc(4242))
     started = []
 
@@ -247,7 +247,7 @@ def test_a_recheck_from_before_the_hash_still_counts(app, review, monkeypatch):
     entry = app.state["reviews"][key(1)]["rechecks"]["0"]
     del entry["hash"], entry["concern"]
     prompt = explain_again_prompt(app, monkeypatch, comment)
-    assert "Kept for a reason." in prompt and "The concern: (it wasn't kept)" in prompt
+    assert "Kept for a reason." in prompt and "The concern: (not recorded)" in prompt
 
 
 def test_a_dropped_comment_cant_be_rechecked_again(app, review):
@@ -376,6 +376,7 @@ class WindowStub:
         self.doubted = {c["id"] for c in comments if self._doubtful(c)}
         self.picked = [c["id"] not in self.doubted for c in comments]
         self.unticked = set(self.doubted)
+        self.chosen = set()
 
     def _doubtful(self, c):
         return m.ReviewWindow._doubtful(self, c)
@@ -498,7 +499,7 @@ def open_window(comments, past=None):
     window.__dict__.update(
         pr={"author": "ann"}, aic={"total": 1.5}, stale=False, past=past, sub=Label(), pane=None,
         comments=list(comments), result={"comments": list(comments)}, picked=[True] * len(comments),
-        doubted=set(), unticked=set(), editing={}, editors={}, _rebuild=lambda: None,
+        doubted=set(), unticked=set(), chosen=set(), editing={}, editors={}, _rebuild=lambda: None,
         actions={"explanation": lambda c: {"status": "done", "stale": False, "verdict": None}})
     return window
 

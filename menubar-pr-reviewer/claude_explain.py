@@ -27,6 +27,7 @@ TOOLS = "Read,Grep,Glob"  # read-only, and only inside the review folder
 
 _lock = threading.Lock()
 _checkout_users = {}  # workdir -> explanations using its checkout
+_checkout_locks = {}  # workdir -> the lock of its checkout, see _checkout_lock()
 
 
 def find_claude():
@@ -114,7 +115,7 @@ def explain_prompt(key, comment, sources=None, rechecked=None):
     prompt = RECHECK_PART_RE.sub(lambda part: part.group(1) if rechecked else "", prompt)
     values = {"key": key, "comment": comment_markdown(comment, sources)}
     if rechecked:
-        values.update(earlier_concern=rechecked["concern"] or "(it wasn't kept)", copilot_reason=rechecked["reason"])
+        values.update(earlier_concern=rechecked["concern"] or "(not recorded)", copilot_reason=rechecked["reason"])
     for name, value in values.items():
         prompt = prompt.replace("{{" + name + "}}", value)
     return prompt
@@ -126,12 +127,30 @@ def output_path(workdir, cid):
 
 # --- The checkout ---------------------------------------------------------------
 
+def _checkout_lock(workdir):
+    """The lock of one review's checkout: held while it's checked out or removed. _lock only guards the counts, so
+    one repo's checkout doesn't hold up the others, nor the app, which counts out on its main thread."""
+    with _lock:
+        return _checkout_locks.setdefault(workdir, threading.Lock())
+
+
+def _count_out(workdir):
+    """One user fewer; True when that was the last one. Under _lock."""
+    users = _checkout_users.get(workdir, 0) - 1
+    if users > 0:
+        _checkout_users[workdir] = users
+        return False
+    _checkout_users.pop(workdir, None)
+    return True
+
+
 def acquire_checkout(workdir, clone, head):
     """Check out the reviewed commit in workdir/checkout, from the repo's clone, unless it's there already. The
     review removed its own checkout when it finished. Each acquire needs a release_checkout()."""
     checkout = os.path.join(workdir, "checkout")
-    with _lock:
+    with _lock:  # counted in first, so a release meanwhile doesn't remove what this checks out
         _checkout_users[workdir] = _checkout_users.get(workdir, 0) + 1
+    with _checkout_lock(workdir):
         try:
             if os.path.isdir(os.path.join(checkout, ".git")) and subprocess.run(
                     ["git", "rev-parse", "HEAD"], cwd=checkout, capture_output=True, text=True).stdout.strip() == head:
@@ -145,10 +164,10 @@ def acquire_checkout(workdir, clone, head):
                 copilot_review.git(["clone", "--local", "--no-checkout", "--quiet", clone, checkout])
             # a symlink the PR adds becomes a file holding its target: nothing in the checkout points outside it
             copilot_review.git(["-c", "core.symlinks=false", "checkout", "--quiet", "--detach", head], cwd=checkout)
+            copilot_review.seal(checkout)  # as the review's own checkout was
         except Exception:
-            _checkout_users[workdir] -= 1
-            if not _checkout_users[workdir]:
-                del _checkout_users[workdir]
+            with _lock:
+                _count_out(workdir)
             raise
 
 
@@ -158,15 +177,28 @@ def adopt_checkout(workdir):
         _checkout_users[workdir] = _checkout_users.get(workdir, 0) + 1
 
 
-def release_checkout(workdir):
-    """Remove the checkout once no explanation reads it."""
-    with _lock:
-        users = _checkout_users.get(workdir, 0) - 1
-        if users > 0:
-            _checkout_users[workdir] = users
-            return
-        _checkout_users.pop(workdir, None)
-        copilot_review.remove_checkout(workdir)
+def release_checkout(workdir, remove=True):
+    """Remove the checkout once no explanation reads it. remove False: only count it out, as when the whole review
+    folder goes anyway; that never waits for a checkout in progress."""
+    if not remove:
+        with _lock:
+            _count_out(workdir)
+        return
+    with _checkout_lock(workdir):  # an acquire counted in meanwhile keeps it; one waiting checks it out again
+        with _lock:
+            last = _count_out(workdir)
+        if last:
+            copilot_review.remove_checkout(workdir)
+
+
+def remove_unused_checkout(workdir):
+    """Remove the checkout a review leaves when it ends, unless an explanation or a re-check has started reading it
+    meanwhile. Under the checkout's lock, so one starting now waits, and checks it out again."""
+    with _checkout_lock(workdir):
+        with _lock:
+            unused = not _checkout_users.get(workdir)
+        if unused:
+            copilot_review.remove_checkout(workdir)
 
 
 # --- Running Claude ---------------------------------------------------------------
@@ -180,11 +212,11 @@ def start(key, workdir, cid, comment, model="default", effort="medium", context=
         raise RuntimeError("Claude Code not found. Install it from https://claude.com/claude-code, then sign in "
                            "by running `claude`.")
     folder = os.path.join(workdir, "explain")
+    if os.path.islink(folder):  # a run in the review folder may have left one, for the app to write through
+        os.remove(folder)
     os.makedirs(folder, exist_ok=True)
     out = output_path(workdir, cid)
-    for path in (out, out.replace(".json", ".log")):
-        if os.path.exists(path):
-            os.remove(path)  # an earlier answer: this one replaces it
+    copilot_review.remove_planted(workdir)  # Claude would load a CLAUDE.md a run left there
     cmd = [
         claude, "-p", explain_prompt(key, comment, sources, rechecked),
         "--output-format", "json",
@@ -199,7 +231,8 @@ def start(key, workdir, cid, comment, model="default", effort="medium", context=
         cmd += ["--autocompact", context]
     # The review folder is the working directory, not the checkout, so the PR's own CLAUDE.md, settings and hooks
     # aren't loaded. Claude gets its own copies of the files; the app closes its own.
-    with open(out, "w") as stdout, open(out.replace(".json", ".log"), "w") as stderr:
+    # an earlier answer goes: this one replaces it
+    with copilot_review.open_new(out) as stdout, copilot_review.open_new(out.replace(".json", ".log")) as stderr:
         return subprocess.Popen(cmd, cwd=workdir, env=environment(account), stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, start_new_session=True)
 
@@ -217,12 +250,14 @@ def read(workdir, cid):
     "seconds"}; raises RuntimeError with why there's none."""
     out = output_path(workdir, cid)
     try:
-        with open(out) as f:
+        with open(out, errors="replace") as f:  # cut off in a character when Claude was killed mid-write
             raw = f.read()
     except FileNotFoundError:
         raise RuntimeError("Claude's answer is gone.") from None
     try:
         result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("not a JSON object")
     except ValueError:
         log = ""
         try:

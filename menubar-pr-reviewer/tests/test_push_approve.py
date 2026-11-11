@@ -63,7 +63,7 @@ def test_new_commits_since_the_review_ask_first(app, github, notes):
     app._push_review(key(1), [COMMENT], None, approve=True)
     assert github["alerts"] == [f"{key(1)} has new commits since this review"]
     # the comments on the reviewed commit, where their lines are; the approval on the latest one
-    assert github["reviews"] == [("push", "reviewed", 1, False), ("approve", None)]
+    assert github["reviews"] == [("push", "reviewed", 1, False), ("approve", "newer")]  # the commit the alert named
     assert notes == [f"Review of {key(1)} pushed and approved"]
 
 

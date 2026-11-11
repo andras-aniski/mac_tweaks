@@ -123,7 +123,7 @@ def test_edits_are_kept_and_an_explanation_of_the_old_text_says_so(app, finished
 
 def test_explanations_and_rechecks_still_running_arent_kept_as_running(app, finished, monkeypatch):
     monkeypatch.setattr(copilot_review, "stop", lambda pid: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda workdir: None)
+    monkeypatch.setattr(claude_explain, "release_checkout", lambda workdir, remove=True: None)
     job = app.state["reviews"][key(1)]
     job["explains"]["1"] = dict(explained(COMMENTS[1]), status="running", pid=1)
     job["rechecks"] = {"0": {"status": "running", "pid": 2, "session": "r", "started": NOW}}

@@ -68,8 +68,12 @@ def load_all(folder, key=None):
         try:
             with open(os.path.join(folder, name)) as f:
                 review = json.load(f)
+            # what the window and its rows read: a file without them, e.g. edited by hand, would break them
+            review["key"].split("#")[1]
+            if not isinstance(review["result"]["comments"], list) or not isinstance(review["ended"], (int, float)):
+                raise TypeError
             reviews.append((review["ended"], review))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
             continue
     return [review for _, review in sorted(reviews, key=lambda r: -r[0])]
 

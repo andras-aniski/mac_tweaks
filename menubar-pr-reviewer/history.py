@@ -113,12 +113,16 @@ def by_model(events, since):
 
 
 def with_model(events, model):
-    """The reviews that used a model, whole, and the pushes, approvals and discards that followed them."""
+    """The reviews that used a model, whole, and the pushes, approvals and discards that followed them; and the
+    re-checks that used it, which go by their own model: the review's may have changed since."""
     kept, last = [], {}  # key -> whether its latest review is kept
     for e in sorted(events, key=lambda e: e["at"]):
         if e["event"] == "review":
             last[e["key"]] = model in [m for m, _ in review_models(e)]
-        if last.get(e["key"]):
+        if e["event"] == "recheck":
+            if model in [m for m, _ in review_models(e)]:
+                kept.append(e)
+        elif last.get(e["key"]):
             kept.append(e)
     return kept
 
@@ -126,8 +130,8 @@ def with_model(events, model):
 def by_pr(events, since=0):
     """The PRs reviewed since a time, the most recently reviewed first:
     [{"key", "title", "author", "rounds", "credits", "tokens", "last"}], where each round is a review event since
-    then with "actions": the push, approve and discard events that followed it, and "number": which round of the
-    PR it was."""
+    then with "actions": the push, approve, discard and re-check events that followed it, and "number": which round
+    of the PR it was. The PR's credits and tokens count its rounds' re-checks too."""
     prs = {}
     for e in sorted(events, key=lambda e: e["at"]):
         pr = prs.setdefault(e["key"], {"key": e["key"], "title": "", "author": "", "rounds": []})
@@ -141,8 +145,9 @@ def by_pr(events, since=0):
         pr["rounds"] = [r for r in pr["rounds"] if r["at"] >= since]
     reviewed = [pr for pr in prs.values() if pr["rounds"]]
     for pr in reviewed:
-        pr["credits"] = sum(r.get("credits") or 0 for r in pr["rounds"])
-        pr["tokens"] = sum(r.get("tokens") or 0 for r in pr["rounds"])
+        rechecks = [a for r in pr["rounds"] for a in r["actions"] if a["event"] == "recheck"]
+        pr["credits"] = sum(r.get("credits") or 0 for r in pr["rounds"] + rechecks)
+        pr["tokens"] = sum(r.get("tokens") or 0 for r in pr["rounds"] + rechecks)
         pr["last"] = pr["rounds"][-1]["at"]
     return sorted(reviewed, key=lambda pr: -pr["last"])
 
@@ -173,6 +178,10 @@ def round_text(r):
     else:
         parts.append(r.get("status") or "?")
     done = []
+    rechecks = [a for a in r["actions"] if a["event"] == "recheck"]
+    if rechecks:
+        spent = sum(a.get("credits") or 0 for a in rechecks)
+        done.append(f'{len(rechecks)} re-check{"s" if len(rechecks) != 1 else ""} ({spent:.1f} AIC)')
     for a in r["actions"]:
         if a["event"] == "push":
             done.append(f'pushed {a.get("posted", 0)}' + (" and the summary" if a.get("summary") else ""))

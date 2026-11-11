@@ -34,7 +34,7 @@ def answer(text="**What's wrong**: 0 counts as missing.", **extra):
 def released(monkeypatch):
     """The review folders whose checkout an explanation let go of, once per release."""
     calls = []
-    monkeypatch.setattr(claude_explain, "release_checkout", calls.append)
+    monkeypatch.setattr(claude_explain, "release_checkout", lambda workdir, remove=True: calls.append(workdir))
     return calls
 
 
@@ -171,8 +171,8 @@ def test_explanations_running_through_a_restart_share_the_checkout(app, review, 
     workdir = m.review_dir(key(1))
     os.makedirs(os.path.join(workdir, "checkout"))
     app.state["reviews"][key(1)]["explains"] = {
-        cid: {"status": "running", "pid": pid, "started": NOW, "model": "default", "effort": "medium",
-              "context": "auto", "hash": ""} for cid, pid in (("0", 1001), ("1", 1002))}
+        cid: {"status": "running", "pid": pid, "proc_started": f"started {pid}", "started": NOW, "model": "default",
+              "effort": "medium", "context": "auto", "hash": ""} for cid, pid in (("0", 1001), ("1", 1002))}
     app._save_state()
     again = m.PRReviewerApp()  # the app restarted while both ran
     again._render = lambda: None

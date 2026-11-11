@@ -40,7 +40,7 @@ def review(app, monkeypatch):
         json.dump({"summary": "S", "comments": COMMENTS}, f)
     started = []
     monkeypatch.setattr(claude_explain, "acquire_checkout", lambda *args: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args: None)
+    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args, **kwargs: None)
 
     def start(key, workdir, cid, *args, **kwargs):
         started.append(("explain", cid))

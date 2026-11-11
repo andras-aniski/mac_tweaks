@@ -48,6 +48,45 @@ class InlineThread:
 
 
 @pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Nothing reaches GitHub or anywhere else: a test that needs a response stubs the call that makes it."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to reach the network")
+    monkeypatch.setattr(m.urllib.request, "urlopen", refuse)
+
+
+@pytest.fixture(autouse=True)
+def scratch_config(tmp_path, monkeypatch):
+    """Every test's config, state, reviews, clones and history are in its own scratch folder, never the real ones:
+    the app deletes clones and reviews it no longer needs when it starts."""
+    monkeypatch.setattr(m, "CONFIG_PATH", str(tmp_path / "config.json"))
+
+
+@pytest.fixture(autouse=True)
+def no_browser(monkeypatch):
+    """Nothing opens in the browser: a test that expects it stubs webbrowser.open."""
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"a test opened {args[:1]} in the browser")
+    monkeypatch.setattr(m.webbrowser, "open", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_dialogs(monkeypatch):
+    """A real alert or text dialog would show on screen and block the run: a test that expects one stubs it."""
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"a test opened a dialog: {args[:1]}")
+    monkeypatch.setattr(m.rumps, "alert", refuse)
+    monkeypatch.setattr(m.rumps, "Window", refuse)
+
+
+@pytest.fixture(autouse=True)
+def fake_pids(monkeypatch):
+    """The pids in the tests' state are made up: after a restart they count as the runs the app started."""
+    monkeypatch.setattr(m.copilot_review, "started_as", lambda pid, marker: bool(pid))
+    monkeypatch.setattr(m.copilot_review, "start_time", lambda pid: f"started {pid}" if pid else None)
+
+
+@pytest.fixture(autouse=True)
 def no_mcp_config(tmp_path, monkeypatch):
     """Copilot's MCP servers come from a scratch file, none by default, never the real one."""
     monkeypatch.setattr(m.copilot_review, "MCP_CONFIG", str(tmp_path / "mcp-config.json"))
@@ -66,7 +105,7 @@ def app(tmp_path, monkeypatch, notes):
     """The app tracking acme/web, on a scratch config folder, without a menu, threads or GitHub."""
     monkeypatch.setattr(m, "CONFIG_PATH", str(tmp_path / "config.json"))
     m.save_config({"repos": [{"owner": "acme", "repo": "web"}], "allow": [], "block": []})
-    monkeypatch.setattr(m.AppHelper, "callAfter", lambda f, *args: f(*args))
+    monkeypatch.setattr(m.AppHelper, "callAfter", lambda f, *args, **kwargs: f(*args, **kwargs))
     monkeypatch.setattr(m.threading, "Thread", InlineThread)
     instance = m.PRReviewerApp()
     instance._render = lambda: None

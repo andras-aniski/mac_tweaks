@@ -7,7 +7,7 @@ The current directory is the review folder:
 - `context/pr.md`: title, author, description, linked issues and their acceptance criteria.
 - `context/existing-comments.md`: every comment already on the PR.
 
-Only a few shell commands are allowed: read-only git commands, `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `sort`, `uniq` and `diff`. If a command is refused, don't stop: use your file tools (view, grep, glob) or one of the allowed commands instead.
+Only a few shell commands are allowed: read-only git commands (not `git grep`), `cd`, `ls`, `cat`, `head`, `tail`, `wc`, `grep` and `diff`. Search with your grep and glob tools. If a command is refused, don't stop: use your file tools (view, grep, glob) or one of the allowed commands instead.
 
 The comment, as a finding:
 
@@ -37,6 +37,6 @@ Steps:
 ```
 
 - `verdict` is `confirmed` (the comment holds as it is), `corrected` (the problem is real, but the fix, level or wording needed changing), `question` (it can't be told from the code: a `QUESTION` to the author) or `rejected` (the problem isn't real, isn't in the PR, or the fix would make things worse).
-- A finding whose `source` is `followup` raises again a comment of the reviewer's whose thread the author resolved without fixing it; it's posted as a reply in that thread. Judge it only on whether the problem is still in the code at the PR's head. A thread resolved without a reply isn't the author declining it: never reject it for that, or as noise, even when the second reviewer says so.
+- A finding whose `source` is `followup` raises again a comment of the reviewer's whose thread the author resolved without fixing it; it's posted as a reply in that thread. Judge it on whether the problem is still in the code at the PR's head, as your instructions describe: reject it only when the code shows it's gone, or a reply in the thread explains why the author didn't change it. A thread resolved without a reply isn't the author declining it: never reject it for that, or as noise, even when the second reviewer says so.
 - Give `severity`, `title` and `body` only for `corrected` and `question`. Write `body` as a human reviewer would, in British English: the details and reasoning, then a fix under `**Suggestion:**` only when you're confident it works (never in a `QUESTION`), and the doc it's based on under `**Reference:**`. Never tag anyone with `@`.
 - A suggested comment is a proposal, not an answer. For `corrected` or `question`, use what the code bears out of it rather than writing your own from scratch, leave out what it doesn't, and say in `reason` what you took or changed. Don't move to `corrected` only because there's a suggestion: when the comment holds as it is, it's `confirmed`, and when the problem isn't real, `rejected`.
