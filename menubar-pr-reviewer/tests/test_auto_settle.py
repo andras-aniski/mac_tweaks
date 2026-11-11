@@ -309,3 +309,96 @@ def test_the_settings_are_kept(app):
     turn_on(app, explain=True, recheck=True)
     automation = m.load_config()["automation"]
     assert (automation["explain"], automation["recheck"]) == (True, True)
+
+
+READY = f"Review of {key(1)} is ready to push"
+NOTHING_LEFT = f"Nothing left to push in {key(1)}"
+DROPPED = {"verdict": "rejected", "reason": "Not in this code."}
+
+
+def test_a_banner_once_claude_agrees_with_every_comment(app, review, notes):
+    turn_on(app, explain=True)
+    explained(app, "correct")
+    assert READY not in notes  # the other comment is still being explained
+    explained(app, "correct", "1")
+    assert notes.count(READY) == 1
+    result = copilot_review.read_result(m.review_dir(key(1)))
+    result["comments"][0].update(body="Use `??` here.", edited=True)
+    app._save_edits(key(1), "s", result)
+    explained(app, "correct")
+    assert notes.count(READY) == 1  # once per review
+
+
+def test_the_banner_waits_until_they_agree(app, review, notes):
+    turn_on(app, explain=True, recheck=True)
+    explained(app, "correct", "1")
+    explained(app, "incorrect")
+    rechecked(app, {"verdict": "corrected", "reason": "Only the guard is untested.", "severity": "nit",
+                    "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
+    assert READY not in notes
+    explained(app, "correct")
+    assert notes.count(READY) == 1
+
+
+def test_no_banner_while_a_comment_is_left_to_me(app, review, notes):
+    turn_on(app, explain=True)  # no re-check: a disagreement is mine
+    explained(app, "correct", "1")
+    explained(app, "incorrect")
+    assert READY not in notes
+
+
+def test_no_banner_without_explain_automatically(app, review, notes):
+    for comment in copilot_review.read_result(m.review_dir(key(1)))["comments"]:
+        app.explain(key(1), "s", comment)
+    explained(app, "correct")
+    explained(app, "correct", "1")
+    assert READY not in notes
+
+
+def test_no_banner_when_it_gets_pushed_automatically(app, review, notes, acted):
+    turn_on(app, explain=True, recheck=True, push=True)
+    explained(app, "correct")
+    explained(app, "correct", "1")
+    assert READY not in notes
+    app._automate()
+    assert acted == ["push"]
+
+
+def test_a_dropped_comment_leaves_the_rest_ready(app, review, notes):
+    turn_on(app, explain=True, recheck=True)
+    explained(app, "correct", "1")
+    explained(app, "incorrect")
+    rechecked(app, DROPPED)
+    assert notes.count(READY) == 1
+
+
+def test_all_dropped_is_ready_to_approve(app, review, notes, monkeypatch):
+    sent = []
+    monkeypatch.setattr(m, "notify", lambda title, message, on_click=None: sent.append((title, message)))
+    turn_on(app, explain=True, recheck=True)
+    for cid in ("0", "1"):
+        explained(app, "incorrect", cid)
+        rechecked(app, DROPPED, cid)
+    assert sent[-1] == (NOTHING_LEFT, "Copilot dropped every comment: ready to approve")
+
+
+def test_all_dropped_with_my_earlier_comments_unfixed(app, review, notes, monkeypatch):
+    sent = []
+    monkeypatch.setattr(m, "notify", lambda title, message, on_click=None: sent.append((title, message)))
+    app.state["reviews"][key(1)]["followups"] = {"not_fixed": 2}
+    turn_on(app, explain=True, recheck=True)
+    for cid in ("0", "1"):
+        explained(app, "incorrect", cid)
+        rechecked(app, DROPPED, cid)
+    assert sent[-1] == (NOTHING_LEFT, "Copilot dropped every comment, but 2 of your earlier comments aren't fixed")
+
+
+def test_no_banner_when_all_dropped_gets_approved_automatically(app, review, notes, acted):
+    turn_on(app, explain=True, recheck=True)
+    app.config["automation"]["approve"] = True  # set_automation asks first
+    for cid in ("0", "1"):
+        explained(app, "incorrect", cid)
+        rechecked(app, DROPPED, cid)
+    assert NOTHING_LEFT not in notes
+    app._automate()
+    assert acted == ["approve"]

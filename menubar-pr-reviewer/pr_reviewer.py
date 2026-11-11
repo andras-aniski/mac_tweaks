@@ -3059,6 +3059,40 @@ class PRReviewerApp(rumps.App):
         if started:
             self._explanation_changed(key)
 
+    def _notify_settled(self, key):
+        """Once the automatic loop has settled a review, Claude agreeing with every comment left, say it's ready to
+        push, or, when Copilot dropped them all, that there's nothing left to push. Once per review, and not when
+        Push or Approve automatically takes it from here: that has a banner of its own. Called when a step ends."""
+        automation = self.config["automation"]
+        job = self.state["reviews"].get(key)
+        if not automation["explain"] or not job or job["status"] != "done" or job.get("settled_notified"):
+            return
+        states = self._comment_states(key, job)
+        if states is None or any(st["kind"] != flow.DONE for _, st in states):
+            return
+        job["settled_notified"] = True
+        self._save_state()
+        left = job["comments"]
+        pr = self._tracked().get(key)
+        on_click = partial(self._notification_clicked, {"review": key, "session": job["session"]})
+        if left:
+            if not (job.get("auto") and automation["push"]):
+                notify(f"Review of {key} is ready to push",
+                       "Claude agrees with " + ("the comment" if left == 1 else f"all {left} comments"), on_click)
+            return
+        mine = pr is not None and self._mine(pr)
+        unfixed = self._followups_open(job)
+        if automation["approve"] and key in self._groups()[0] and not mine and not unfixed:
+            return  # _automate approves it
+        if mine:
+            message = "Copilot dropped every comment"
+        elif unfixed:
+            message = (f"Copilot dropped every comment, but {unfixed} of your earlier comments "
+                       + ("isn't" if unfixed == 1 else "aren't") + " fixed")
+        else:
+            message = "Copilot dropped every comment: ready to approve"
+        notify(f"Nothing left to push in {key}", message, on_click)
+
     def _comment_states(self, key, job):
         """[(comment, flow.state)] of a finished review's comments, or None when its result can't be read."""
         window = self.windows.get(key)
@@ -3443,6 +3477,7 @@ class PRReviewerApp(rumps.App):
                 ended.add(key)
         for key in ended:  # not in the loop: the next step adds to the entries it goes through
             self._auto_settle(key)
+            self._notify_settled(key)
         if ended:
             self._render()
 
@@ -3613,6 +3648,7 @@ class PRReviewerApp(rumps.App):
                 ended.add(key)
         for key in ended:  # not in the loop: the next step adds to the entries it goes through
             self._auto_settle(key)
+            self._notify_settled(key)
         if ended:
             self._render()
 
