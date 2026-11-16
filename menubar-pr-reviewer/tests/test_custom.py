@@ -110,10 +110,10 @@ def test_remove_asks_when_there_is_a_review(app, started, monkeypatch):
     monkeypatch.setattr(app, "_drop_review", lambda k: app.state["reviews"].pop(k))
     load(app)
     app._got_pr(OTHER, other_pr(), None)
-    assert app.remove_custom(OTHER) is not None  # the dialog, once the menu has closed
+    assert app.remove(OTHER) is not None  # the dialog, once the menu has closed
     assert app.state["custom"] == [OTHER]
     del app.state["reviews"][OTHER]
-    assert app.remove_custom(OTHER) is None
+    assert app.remove(OTHER) is None
     assert app.state["custom"] == [] and OTHER not in app._groups()[0]
 
 
@@ -128,3 +128,52 @@ def test_my_own_pr_isnt_approved_automatically(app, monkeypatch):
     app.config["automation"]["approve"] = True
     app._automate()
     assert acted == []
+
+
+@pytest.fixture
+def off_the_list(app):
+    """bob's PRs: reviewed by Copilot (1), and on GitHub (2); then the allow list in use leaves bob out."""
+    load(app, make_pr(1, author="bob"), make_pr(2, author="bob", review="COMMENTED"), make_pr(3, author="ann"))
+    app.state["reviews"][key(1)] = {"status": "done", "session": "s", "started": NOW, "comments": 0,
+                                    "credits": {"total": 1.0, "agents": []}}
+    app.config.update(allow=["ann"], author_filter="allow")
+    app._render_menu(*app._groups())
+    return app
+
+
+def test_prs_by_authors_off_the_list_i_reviewed_have_remove(off_the_list):
+    app = off_the_list
+    assert groups(app) == {"to review": [1, 3], "reviewed": [2], "ignored": [], "approved": []}
+    assert app.menu_structure[3] == [key(1), key(2)]  # Remove, not Ignore
+
+
+def test_removing_one_hides_it(off_the_list, monkeypatch):
+    app = off_the_list
+    monkeypatch.setattr(app, "_drop_review", lambda k: app.state["reviews"].pop(k))
+    monkeypatch.setattr(m.rumps, "alert", lambda *args, **kwargs: 1)
+    app.remove(key(1))()  # asks first: it has a Copilot review
+    assert app.remove(key(2)) is None
+    assert key(1) not in app.state["reviews"]
+    assert groups(app) == {"to review": [3], "reviewed": [], "ignored": [], "approved": []}
+    app.config["author_filter"] = "none"  # bob is back: the removed ones are in Ignored, or Reviewed
+    assert groups(app) == {"to review": [3], "reviewed": [2], "ignored": [1], "approved": []}
+
+
+def test_the_buttons_of_their_rows(app, monkeypatch):
+    """Back in To review (4: my review dismissed), Remove comes after Approve."""
+    built = {}
+
+    def row_item(k, on_open, buttons, on_github):
+        built[k] = [title for title, _ in buttons]
+        return m.rumps.MenuItem(k)
+
+    monkeypatch.setattr(m, "pr_row_item", row_item)
+    load(app, make_pr(2, author="bob", review="COMMENTED"), make_pr(3, author="ann"),
+         make_pr(4, author="bob", review="DISMISSED"))
+    app.config.update(allow=["ann"], author_filter="allow")
+    app.menu_structure = None
+    monkeypatch.setattr(app, "_fill_row", lambda *args: None)
+    monkeypatch.setattr(app, "_render_status", lambda: None)
+    app._render_menu(*app._groups())
+    assert built == {key(4): ["Review", "Approve", "Remove"], key(3): ["Review", "Ignore"],
+                     key(2): ["Review", "Remove"]}

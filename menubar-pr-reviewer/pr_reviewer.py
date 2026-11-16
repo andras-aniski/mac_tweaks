@@ -2668,13 +2668,18 @@ class PRReviewerApp(rumps.App):
         To review / ignored: the rest, by authors that pass the allow and block lists. My own PRs are in none.
         PRs reviewed from "Review a PR…" are in To review whoever wrote them, while their Copilot review lasts and
         until I review them on GitHub.
+        PRs by authors the lists leave out (_outside()), e.g. after switching lists, are listed as those are: in
+        To review while their Copilot review lasts, else only once I've reviewed them, until I remove them.
         """
         to_review, reviewed, ignored, approved = [], [], [], []
         for key, pr in self._tracked().items():
             custom = key in self.state["custom"]
             if self._mine(pr) and not custom:
                 continue
-            if back_to_review(pr) or (custom and key in self.state["reviews"]):
+            outside = self._outside(key, pr)
+            if outside and key in self.state["ignored"]:
+                continue  # removed
+            if back_to_review(pr) or ((custom or outside) and key in self.state["reviews"]):
                 to_review.append((key, pr))
             elif pr["review"] and pr["review"]["state"] == "APPROVED":
                 approved.append((key, pr))
@@ -2682,7 +2687,7 @@ class PRReviewerApp(rumps.App):
                 reviewed.append((key, pr))
             elif custom:
                 to_review.append((key, pr))
-            elif not author_ok(pr["author"], self.config):
+            elif outside:
                 continue
             elif key in self.state["ignored"]:
                 ignored.append((key, pr))
@@ -2706,6 +2711,11 @@ class PRReviewerApp(rumps.App):
 
     def _mine(self, pr):
         return bool(self.login) and same_login(pr["author"]) == same_login(self.login)
+
+    def _outside(self, key, pr):
+        """A listed PR whose author the list in use leaves out. Its row has Remove, as a PR from "Review a PR…"
+        does."""
+        return key not in self.state["custom"] and not self._mine(pr) and not author_ok(pr["author"], self.config)
 
     def _notify_back(self, quiet=()):
         """Notify about PRs I reviewed that are back in To review. quiet: repos, and PRs from "Review a PR…",
@@ -2797,7 +2807,8 @@ class PRReviewerApp(rumps.App):
             [key for key in to_review if key not in done],
             [key for key in to_review if key in done],
             [key for key in to_review if back_to_review(tracked[key])],  # back from Reviewed: Approve, not Ignore
-            list(self.state["custom"]),  # Remove, not Ignore
+            [key for key in [*to_review, *reviewed]  # Remove, not Ignore
+             if key in self.state["custom"] or self._outside(key, tracked[key])],
             list(reviewed),
             list(ignored),
             list(approved),
@@ -2821,7 +2832,7 @@ class PRReviewerApp(rumps.App):
         # rumps registers every MenuItem in a class-level dict and clear() doesn't drop them
         self._forget_items(self.menu)
         self.menu.clear()
-        to_review, to_approve, back, custom, reviewed, ignored, approved, repos = self.menu_structure
+        to_review, to_approve, back, removable, reviewed, ignored, approved, repos = self.menu_structure
         self.rows = {}
         items = []
 
@@ -2830,10 +2841,12 @@ class PRReviewerApp(rumps.App):
                 # it's been reviewed: no ignoring, but approving once my comments are addressed
                 if key in back:
                     own = [buttons[0], ("Approve", self.approve)]
-                elif key in custom:
-                    own = [buttons[0], ("Remove", self.remove_custom)]
+                elif key in removable:
+                    own = [buttons[0]]
                 else:
                     own = buttons
+                if key in removable:  # after Approve on a back row
+                    own = own + [("Remove", self.remove)]
                 item = pr_row_item(key, partial(self._open_pr, key), [
                     (title, partial(callback, key)) for title, callback in own
                 ], partial(self._open_on_github, key))
@@ -2884,7 +2897,7 @@ class PRReviewerApp(rumps.App):
             items.append(None)
 
         self.stats_item = rumps.MenuItem("Review statistics…", callback=self.show_stats)
-        if repos or custom:
+        if repos or self.state["custom"]:
             items.append(rumps.MenuItem("Refresh now", callback=self.refresh))
         items.append(rumps.MenuItem("Review a PR…", callback=self.review_pr))
         items.append(rumps.MenuItem("Past reviews…", callback=self.show_past_reviews))
@@ -4487,20 +4500,28 @@ class PRReviewerApp(rumps.App):
             self.custom_prs[key] = pr
         self._start_review(key)
 
-    def remove_custom(self, key):
-        """The Remove button of a PR from "Review a PR…": takes its Copilot review along, after asking."""
+    def remove(self, key):
+        """The Remove button of a PR from "Review a PR…", or of one whose author the list in use leaves out: takes
+        its Copilot review along, after asking."""
         if key in self.state["reviews"]:
-            return partial(self._confirm_remove_custom, key)
-        self._forget_custom(key)
-        self._save_state()
-        self._render()
+            return partial(self._confirm_remove, key)
+        self._remove(key)
 
-    def _confirm_remove_custom(self, key):
+    def _confirm_remove(self, key):
         if rumps.alert(f"Remove {key}?", "Its Copilot review is stopped, or moves to Past reviews. Nothing is pushed.",
                        ok="Remove", cancel="Cancel") == 1:
+            self._remove(key)
+
+    def _remove(self, key):
+        if key in self.state["custom"]:
             self._forget_custom(key)
-            self._save_state()
-            self._render()
+        else:  # its author is off the list: ignored, so it's hidden, and in Ignored once the author is back on it
+            if key not in self.state["ignored"]:
+                self.state["ignored"].append(key)
+            if key in self.state["reviews"]:
+                self._drop_review(key)
+        self._save_state()
+        self._render()
 
     def _forget_custom(self, key):
         """Stop listing a PR from "Review a PR…", and drop its review. The caller saves the state."""

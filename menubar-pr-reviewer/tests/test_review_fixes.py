@@ -81,7 +81,7 @@ def test_a_custom_pr_never_read_since_the_start_still_has_a_row_to_remove_it(app
     monkeypatch.setattr(app, "_render_title", counted.append)
     m.PRReviewerApp._render(app)
     assert counted == [0]  # not a PR waiting on me
-    app.remove_custom("other/lib#5")
+    app.remove("other/lib#5")
     assert "other/lib#5" not in app.state["custom"] and "other/lib#5" not in app.custom_prs
 
 
