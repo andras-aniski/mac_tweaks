@@ -1,0 +1,3 @@
+#!/bin/sh
+# Starts menubar-claude-tap in the background, or runs its command line when given arguments.
+exec "$(dirname "$(realpath "$0")")/../scripts/launch.sh" menubar-claude-tap claude_tap.py "$@"

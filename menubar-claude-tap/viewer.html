@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Tap</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #fbfbfa; --panel: #ffffff; --line: #e4e4e0; --text: #1d1d1b; --muted: #6d6d68;
+  --accent: #c15f3c; --sel: #f3e7e1; --code: #f4f4f1;
+  --ok: #2f7d4a; --warn: #a86a00; --bad: #b3261e; --info: #2b5fa8;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1a19; --panel: #222220; --line: #34342f; --text: #ecebe6; --muted: #9b9a93;
+    --accent: #e08a65; --sel: #3a2c25; --code: #2a2a27;
+    --ok: #6cc28a; --warn: #e0b04f; --bad: #f08079; --info: #86aef0;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; display: flex; flex-direction: column; }
+header { display: flex; gap: 12px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+header h1 span { color: var(--accent); }
+header input[type=search] { flex: 0 1 260px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+header label { color: var(--muted); display: flex; gap: 4px; align-items: center; }
+header .count { margin-left: auto; color: var(--muted); }
+main { flex: 1; display: flex; min-height: 0; }
+#list { width: 360px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); background: var(--panel); }
+#detail { flex: 1; overflow-y: auto; padding: 14px 20px 40px; min-width: 0; }
+.row { padding: 7px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.row:hover { background: var(--code); }
+.row.sel { background: var(--sel); }
+.row .top { display: flex; gap: 8px; align-items: baseline; }
+.row .time { font-family: var(--mono); color: var(--muted); font-size: 12px; }
+.row .model { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.badge { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: 11px; font-weight: 600; border: 1px solid currentColor; white-space: nowrap; }
+.s2 { color: var(--ok); } .s4 { color: var(--warn); } .s5, .err { color: var(--bad); } .pend { color: var(--info); }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 12px 0 14px; }
+.tabs button { border: 0; background: none; color: var(--muted); padding: 6px 12px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+h2 { font-size: 16px; margin: 0; font-weight: 600; word-break: break-all; }
+h3 { font-size: 13px; margin: 20px 0 8px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+table { border-collapse: collapse; width: 100%; max-width: 900px; }
+td, th { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 500; color: var(--muted); width: 230px; }
+td.num { font-family: var(--mono); text-align: right; width: 110px; }
+.note { color: var(--muted); font-size: 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { font-family: var(--mono); font-size: 11.5px; background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+pre { font-family: var(--mono); font-size: 12px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 4px 0; white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow: auto; }
+.block { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--panel); }
+.block > .head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.block > .head b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+.msg { border-left: 3px solid var(--line); padding-left: 10px; margin: 14px 0; }
+.msg.user { border-left-color: var(--info); } .msg.assistant { border-left-color: var(--accent); } .msg.system { border-left-color: var(--warn); }
+.msg > .head { font-weight: 600; font-size: 12px; }
+.cache { color: var(--accent); }
+details > summary { cursor: pointer; }
+.tree { font-family: var(--mono); font-size: 12px; }
+.tree details { margin-left: 14px; }
+.tree .kv { margin-left: 14px; white-space: pre-wrap; word-break: break-word; }
+.tree .k { color: var(--info); }
+.tree .str { color: var(--ok); } .tree .num { color: var(--warn); } .tree .lit { color: var(--accent); }
+.tree > details { margin-left: 0; }
+.empty { color: var(--muted); padding: 40px; text-align: center; }
+button.copy { font: inherit; font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; }
+.events td { font-family: var(--mono); font-size: 12px; }
+@media (max-width: 760px) {
+  main { flex-direction: column; }
+  #list { width: auto; max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--line); }
+  #detail { padding: 12px 16px 40px; }
+  th { width: 140px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1><span>⇄</span> Claude Tap</h1>
+  <input type="search" id="filter" placeholder="Filter: model, path, id…">
+  <label><input type="checkbox" id="onlyMessages"> /v1/messages only</label>
+  <span class="count" id="count"></span>
+</header>
+<main>
+  <nav id="list"></nav>
+  <section id="detail"><div class="empty">Pick a call on the left.<br><br>Nothing yet? Start Claude Code through the tap:<pre id="startCmd"></pre></div></section>
+</main>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const API = "/__tap/api/exchanges";
+let summaries = [], listKey = "", selected = null, current = null, tab = "overview";
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid instanceof Node ? kid : String(kid));
+  return e;
+}
+const fmt = (n) => (typeof n === "number" ? n.toLocaleString("en-US") : "–");
+const secs = (s) => (typeof s === "number" ? (s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(2)} s`) : "–");
+const clock = (t) => new Date(t * 1000).toLocaleTimeString("en-GB");
+const kTok = (n) => (n >= 10000 ? `${(n / 1000).toFixed(0)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+function statusBadge(s) {
+  if (s.pending) return el("span", { class: "badge pend" }, "…");
+  if (s.status == null) return el("span", { class: "badge err" }, "failed");
+  return el("span", { class: `badge s${String(s.status)[0]}` }, s.status);
+}
+
+// --- list ---------------------------------------------------------------
+
+async function poll() {
+  try {
+    const res = await fetch(API, { cache: "no-store" });
+    summaries = await res.json();
+  } catch { return; }
+  renderList();
+  if (selected && (!current || current.pending)) {
+    const s = summaries.find((x) => x.id === selected);
+    if (s && (!current || !s.pending)) load(selected, false);
+  }
+}
+
+function visible() {
+  const q = $("#filter").value.trim().toLowerCase();
+  const only = $("#onlyMessages").checked;
+  return summaries.filter((s) => {
+    const path = (s.path || "").split("?")[0];
+    if (only && path !== "/v1/messages") return false;
+    if (!q) return true;
+    return [s.model, s.path, s.id, s.stop_reason, s.request_id, s.error].some((v) => v && String(v).toLowerCase().includes(q));
+  });
+}
+
+function renderList() {
+  const rows = visible();
+  const key = JSON.stringify([rows, selected]);
+  if (key === listKey) return;
+  listKey = key;
+  $("#count").textContent = `${rows.length} of ${summaries.length} calls`;
+  const list = $("#list");
+  list.replaceChildren(...rows.map((s) => {
+    const u = s.usage || {};
+    const input = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+    const bits = [];
+    if (u.output_tokens != null) bits.push(`${kTok(input)} in`, `${kTok(u.output_tokens)} out`);
+    if (u.cache_read_input_tokens) bits.push(`${Math.round((100 * u.cache_read_input_tokens) / input)}% cached`);
+    if (s.stop_reason) bits.push(s.stop_reason);
+    if (s.duration != null) bits.push(secs(s.duration));
+    if (s.error) bits.push(s.error);
+    return el("div", { class: `row${s.id === selected ? " sel" : ""}`, onclick: () => select(s.id) },
+      el("div", { class: "top" }, el("span", { class: "time" }, clock(s.started)), el("span", { class: "model" }, s.model || s.path), statusBadge(s)),
+      el("div", { class: "sub" }, `${s.method} ${s.path}`),
+      bits.length ? el("div", { class: "sub" }, bits.join(" · ")) : null);
+  }));
+}
+
+function select(id) {
+  if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
+  selected = id;
+  current = null;
+  listKey = "";
+  renderList();
+  load(id, true);
+}
+
+async function load(id, reset) {
+  try {
+    const res = await fetch(`${API}/${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    const ex = await res.json();
+    if (id !== selected) return;
+    current = ex;
+    renderDetail(reset);
+  } catch {
+    if (id === selected) $("#detail").replaceChildren(el("div", { class: "empty" }, "This call isn't recorded any more."));
+  }
+}
+
+// --- detail -------------------------------------------------------------
+
+const TABS = [["overview", "Overview"], ["request", "Request"], ["response", "Response"], ["headers", "Headers"], ["raw", "Raw JSON"]];
+
+function renderDetail(reset) {
+  const ex = current, req = ex.request || {}, res = ex.response || {};
+  const scroll = $("#detail").scrollTop;
+  const body = { overview, request: requestTab, response: responseTab, headers: headersTab, raw: rawTab }[tab](ex);
+  $("#detail").replaceChildren(
+    el("h2", {}, `${req.method} ${req.path} `, ex.pending ? el("span", { class: "badge pend" }, "in flight") : statusBadge({ status: res.status })),
+    el("div", { class: "note" }, `${new Date(ex.started * 1000).toLocaleString("en-GB")} · ${ex.upstream} · id ${ex.id}`),
+    el("div", { class: "tabs" }, TABS.map(([k, label]) => el("button", { class: k === tab ? "on" : null, onclick: () => { tab = k; renderDetail(true); } }, label))),
+    body);
+  if (!reset) $("#detail").scrollTop = scroll;
+}
+
+const reqBody = (ex) => (ex.request && typeof ex.request.body === "object" && ex.request.body) || {};
+const resMessage = (ex) => {
+  const r = ex.response || {};
+  if (r.message) return r.message;
+  return r.body && typeof r.body === "object" && !Array.isArray(r.body) ? r.body : null;
+};
+
+function kvTable(rows) {
+  return el("table", {}, rows.filter(Boolean).map(([k, v, note]) =>
+    el("tr", {}, el("th", {}, k), el("td", {}, v instanceof Node ? v : String(v ?? "–"), note ? el("div", { class: "note" }, note) : null))));
+}
+
+function cacheBreakpoints(body) {
+  const spots = [];
+  (body.tools || []).forEach((t, i) => t.cache_control && spots.push(`tools[${i}] ${t.name || ""}`));
+  if (Array.isArray(body.system)) body.system.forEach((b, i) => b.cache_control && spots.push(`system[${i}]`));
+  (body.messages || []).forEach((m, i) => Array.isArray(m.content) && m.content.forEach((b, j) => b.cache_control && spots.push(`messages[${i}].content[${j}]`)));
+  if (body.cache_control) spots.push("top-level (automatic)");
+  return spots;
+}
+
+function overview(ex) {
+  const body = reqBody(ex), msg = resMessage(ex), res = ex.response || {}, h = res.headers || {}, rh = (ex.request || {}).headers || {};
+  const out = [];
+  if (ex.error) out.push(el("h3", {}, "Error"), el("pre", { class: "err" }, ex.error));
+  if (msg && msg.type === "error") out.push(el("h3", {}, "API error"), el("pre", { class: "err" }, JSON.stringify(msg.error, null, 2)));
+
+  out.push(el("h3", {}, "Timing"), kvTable([
+    ["Time to first byte", secs(ex.ttfb), "Until the response headers arrived. For a stream, the text follows as it is generated."],
+    ["Total", ex.pending ? "still running" : secs(ex.duration)],
+  ]));
+
+  const u = (msg && msg.usage) || {};
+  if (Object.keys(u).length) {
+    const read = u.cache_read_input_tokens || 0, write = u.cache_creation_input_tokens || 0, plain = u.input_tokens || 0;
+    const total = read + write + plain;
+    const rows = [
+      ["input_tokens", plain, "Prompt tokens after the last cache breakpoint: full price."],
+      ["cache_creation_input_tokens", write, "Prompt tokens written to the cache by this call: a bit more than full price (1.25× for 5 minutes, 2× for 1 hour)."],
+      ["cache_read_input_tokens", read, "Prompt tokens served from the cache: 0.1× price, and faster."],
+      ["Prompt total", total, total ? `${Math.round((100 * read) / total)}% of the prompt came from the cache.` : null],
+      ["output_tokens", u.output_tokens, "Generated tokens, thinking included, even when the thinking isn't shown."],
+    ];
+    out.push(el("h3", {}, "Token usage"), el("table", {}, rows.map(([k, v, n]) =>
+      el("tr", {}, el("th", {}, k), el("td", { class: "num" }, fmt(v)), el("td", { class: "note" }, n || "")))));
+    const extra = Object.fromEntries(Object.entries(u).filter(([k]) => !["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].includes(k)));
+    if (Object.keys(extra).length) out.push(el("div", { class: "tree" }, tree(extra, 0, "other usage fields")));
+  }
+
+  if (body.model || body.messages) {
+    const sys = typeof body.system === "string" ? [{ text: body.system }] : body.system || [];
+    const sysChars = sys.reduce((n, b) => n + (b.text || "").length, 0);
+    const bps = cacheBreakpoints(body);
+    out.push(el("h3", {}, "What was sent"), kvTable([
+      ["model", body.model],
+      ["max_tokens", fmt(body.max_tokens), "The cap on this response's output. Hitting it ends the reply with stop_reason max_tokens."],
+      ["stream", String(!!body.stream), body.stream ? "Server-sent events: the reply arrives in pieces. The Response tab shows the events and the message they add up to." : null],
+      body.thinking && ["thinking", JSON.stringify(body.thinking)],
+      body.output_config && ["output_config", JSON.stringify(body.output_config), "effort sets how hard the model works (and how many tokens it spends)."],
+      body.tool_choice && ["tool_choice", JSON.stringify(body.tool_choice)],
+      body.temperature != null && ["temperature", body.temperature],
+      body.metadata && ["metadata", JSON.stringify(body.metadata)],
+      ["system", `${sys.length} block${sys.length === 1 ? "" : "s"}, ${fmt(sysChars)} characters`],
+      ["tools", `${(body.tools || []).length}`, (body.tools || []).map((t) => t.name || t.type).join(", ")],
+      ["messages", `${(body.messages || []).length}`, "The whole conversation is sent again on every call: the API keeps no state between calls."],
+      ["Cache breakpoints", bps.length ? bps.join(", ") : "none", "cache_control marks where a cached prefix ends (tools → system → messages, in that order). Up to 4 per request."],
+      ["Other parameters", Object.keys(body).filter((k) => !["model", "max_tokens", "stream", "thinking", "output_config", "tool_choice", "temperature", "metadata", "system", "tools", "messages"].includes(k)).join(", ") || "none"],
+    ]));
+  }
+
+  if (msg && msg.type !== "error") {
+    const blocks = (msg.content || []).map((b) => (b.type === "tool_use" || b.type === "server_tool_use" ? `${b.type}(${b.name})` : b.type));
+    out.push(el("h3", {}, "What came back"), kvTable([
+      ["id", msg.id],
+      ["model", msg.model],
+      ["stop_reason", msg.stop_reason, {
+        end_turn: "The model finished its turn.",
+        tool_use: "The model wants tools run: the client runs them and calls again with tool_result blocks.",
+        max_tokens: "Cut off at max_tokens.",
+        stop_sequence: "Hit one of the stop_sequences.",
+        pause_turn: "A long server-tool turn was paused: send it back to continue.",
+        refusal: "The model declined; see stop_details.",
+      }[msg.stop_reason]],
+      msg.stop_details && ["stop_details", JSON.stringify(msg.stop_details)],
+      ["content", blocks.join(", ") || "none"],
+    ]));
+  }
+
+  const betas = (rh["anthropic-beta"] || "").split(",").map((s) => s.trim()).filter(Boolean);
+  out.push(el("h3", {}, "Protocol"), kvTable([
+    ["anthropic-version", rh["anthropic-version"], "API version header, sent on every call."],
+    ["anthropic-beta", betas.length ? el("div", { class: "chips" }, betas.map((b) => el("span", { class: "chip" }, b))) : "none", "Opt-ins to beta features."],
+    ["Credential", rh["x-api-key"] ? `x-api-key: ${rh["x-api-key"]}` : rh.authorization ? `authorization: ${rh.authorization}` : "none", "Redacted: only its kind is kept (sk-ant-api… is an API key, sk-ant-oat… an OAuth token from a Claude subscription)."],
+    ["user-agent", rh["user-agent"]],
+    ["request-id", h["request-id"], "Quote this to Anthropic support when asking about a call."],
+  ]));
+
+  const limits = Object.entries(h).filter(([k]) => k.startsWith("anthropic-ratelimit-") || k === "retry-after");
+  if (limits.length) out.push(el("h3", {}, "Rate limits (response headers)"), kvTable(limits.map(([k, v]) => [k.replace("anthropic-ratelimit-", "…-"), v])));
+  return el("div", {}, out);
+}
+
+// --- content blocks ---------------------------------------------------------
+
+function cacheMark(b) {
+  return b && b.cache_control ? el("span", { class: "badge cache", title: "Cache breakpoint: the prompt up to and including this block can be cached" }, `cache_control ${b.cache_control.type}${b.cache_control.ttl ? " " + b.cache_control.ttl : ""}`) : null;
+}
+
+function textPre(text) { return el("pre", {}, text); }
+
+function block(b) {
+  if (typeof b === "string") b = { type: "text", text: b };
+  const head = (...bits) => el("div", { class: "head" }, el("b", {}, b.type), ...bits, cacheMark(b));
+  switch (b.type) {
+    case "text":
+      return el("div", { class: "block" }, head(`${fmt((b.text || "").length)} chars`, b.citations ? `${b.citations.length} citations` : null), textPre(b.text || ""),
+        b.citations ? el("div", { class: "tree" }, tree(b.citations, 0, "citations")) : null);
+    case "thinking":
+      return el("div", { class: "block" }, head(b.signature ? `signature ${fmt(b.signature.length)} chars` : null),
+        b.thinking ? textPre(b.thinking) : el("div", { class: "note" }, "Empty: the reasoning happened (and was billed) but isn't shown. Set thinking.display to \"summarized\" to get a summary."));
+    case "redacted_thinking":
+      return el("div", { class: "block" }, head("encrypted reasoning, passed back as is"));
+    case "tool_use": case "server_tool_use": case "mcp_tool_use":
+      return el("div", { class: "block" }, head(el("span", {}, b.name), el("span", { class: "note" }, b.id)), el("div", { class: "tree" }, tree(b.input, 0, "input", true)));
+    case "tool_result": case "mcp_tool_result": {
+      const c = b.content;
+      return el("div", { class: "block" }, head(el("span", { class: "note" }, `for ${b.tool_use_id}`), b.is_error ? el("span", { class: "badge err" }, "is_error") : null),
+        typeof c === "string" ? textPre(c) : Array.isArray(c) ? c.map(block) : el("div", { class: "tree" }, tree(c, 0, "content")));
+    }
+    case "image": case "document": {
+      const s = b.source || {};
+      return el("div", { class: "block" }, head(`${s.type || ""} ${s.media_type || ""}`, s.data ? `${fmt(s.data.length)} base64 chars` : s.url || s.file_id || ""));
+    }
+    default:
+      return el("div", { class: "block" }, head(), el("div", { class: "tree" }, tree(b, 0, b.type, true)));
+  }
+}
+
+function message(m, i) {
+  const content = typeof m.content === "string" ? [m.content] : m.content || [];
+  return el("div", { class: `msg ${m.role}` }, el("div", { class: "head" }, `messages[${i}] · ${m.role}`), content.map(block));
+}
+
+function requestTab(ex) {
+  const body = reqBody(ex);
+  if (!body.messages) return el("div", {}, el("div", { class: "note" }, `${ex.request.body_kind} body, ${fmt(ex.request.body_bytes)} bytes`), rawValue(ex.request.body));
+  const sys = typeof body.system === "string" ? [{ type: "text", text: body.system }] : body.system || [];
+  const rest = Object.fromEntries(Object.entries(body).filter(([k]) => !["system", "tools", "messages"].includes(k)));
+  return el("div", {},
+    el("h3", {}, "Parameters"), el("div", { class: "tree" }, tree(rest, 0, "", true)),
+    el("h3", {}, `System (${sys.length})`), el("div", { class: "note" }, "Instructions for the whole conversation, outside the messages."), sys.map(block),
+    el("h3", {}, `Tools (${(body.tools || []).length})`), el("div", { class: "note" }, "Each tool's name, description and input_schema are part of the prompt and count as input tokens."),
+    (body.tools || []).map((t, i) => el("details", { class: "block" },
+      el("summary", {}, el("b", {}, t.name || t.type), t.type && t.name ? el("span", { class: "note" }, ` ${t.type}`) : null, " ", cacheMark(t)),
+      t.description ? textPre(t.description) : null,
+      el("div", { class: "tree" }, tree(Object.fromEntries(Object.entries(t).filter(([k]) => k !== "description" && k !== "name")), 0, `tools[${i}]`, true)))),
+    el("h3", {}, `Messages (${(body.messages || []).length})`), body.messages.map(message));
+}
+
+function responseTab(ex) {
+  const res = ex.response;
+  if (!res) return el("div", { class: "note" }, ex.pending ? "Waiting for the response…" : "No response: " + (ex.error || "unknown error"));
+  const msg = resMessage(ex), out = [];
+  if (res.events) {
+    const counts = {};
+    res.events.forEach((e) => (counts[e.event] = (counts[e.event] || 0) + 1));
+    out.push(el("h3", {}, "Stream"), el("div", { class: "note" }, "The response came as server-sent events. The message below is what they add up to, like the SDK's get_final_message()."),
+      el("table", { class: "events" }, Object.entries(counts).map(([k, n]) => el("tr", {}, el("th", {}, k), el("td", { class: "num" }, fmt(n))))),
+      el("details", {}, el("summary", {}, `All ${fmt(res.events.length)} events`),
+        el("table", { class: "events" }, res.events.map((e, i) => el("tr", {}, el("td", { class: "note" }, i), el("td", {}, e.event), el("td", {}, typeof e.data === "string" ? e.data : JSON.stringify(e.data)))))));
+  }
+  if (msg && msg.content) {
+    const rest = Object.fromEntries(Object.entries(msg).filter(([k]) => k !== "content"));
+    out.push(el("h3", {}, "Message"), el("div", { class: "tree" }, tree(rest, 0, "", true)), el("div", { class: "msg assistant" }, el("div", { class: "head" }, "content"), msg.content.map(block)));
+  } else if (!res.events) {
+    out.push(el("div", { class: "note" }, `${res.body_kind} body, ${fmt(res.body_bytes)} bytes`), rawValue(res.body));
+  }
+  return el("div", {}, out);
+}
+
+function headersTab(ex) {
+  const table = (h) => el("table", {}, Object.entries(h || {}).sort().map(([k, v]) => el("tr", {}, el("th", {}, k), el("td", { class: "tree" }, v))));
+  return el("div", {},
+    el("h3", {}, "Request headers (as Claude sent them)"), table(ex.request.headers),
+    el("div", { class: "note" }, "Secrets are redacted. The tap forwards them unchanged, except Host and Accept-Encoding (set to identity so the stream can be read)."),
+    el("h3", {}, "Response headers"), ex.response ? table(ex.response.headers) : el("div", { class: "note" }, "none"));
+}
+
+function copyButton(label, value) {
+  return el("button", { class: "copy", onclick: (e) => { navigator.clipboard.writeText(JSON.stringify(value, null, 2)); e.target.textContent = "Copied"; setTimeout(() => (e.target.textContent = label), 1200); } }, label);
+}
+
+function rawTab(ex) {
+  const res = ex.response || {};
+  return el("div", {},
+    el("h3", {}, "Request body"), copyButton("Copy request JSON", ex.request.body), el("div", { class: "tree" }, tree(ex.request.body, 0, "body", true)),
+    el("h3", {}, "Response"), copyButton("Copy response JSON", res.message || res.body), el("div", { class: "tree" }, tree(res.message || res.body, 0, res.message ? "message (assembled from the stream)" : "body", true)),
+    el("h3", {}, "Whole record"), el("div", { class: "tree" }, tree(ex, 0, "exchange", false)));
+}
+
+function rawValue(v) { return typeof v === "string" ? textPre(v) : el("div", { class: "tree" }, tree(v, 0, "body", true)); }
+
+// --- JSON tree --------------------------------------------------------------
+
+function leaf(v) {
+  if (typeof v === "string") return el("span", { class: "str" }, JSON.stringify(v));
+  if (typeof v === "number") return el("span", { class: "num" }, String(v));
+  return el("span", { class: "lit" }, String(v));
+}
+
+function tree(v, depth, label, open) {
+  if (v === null || typeof v !== "object") return el("div", { class: "kv" }, label ? el("span", { class: "k" }, `${label}: `) : null, leaf(v));
+  const entries = Array.isArray(v) ? v.map((x, i) => [i, x]) : Object.entries(v);
+  const size = Array.isArray(v) ? `[${entries.length}]` : `{${entries.length}}`;
+  if (!entries.length) return el("div", { class: "kv" }, label !== "" ? el("span", { class: "k" }, `${label}: `) : null, size);
+  const d = el("details", { open: open || depth < 1 ? true : null },
+    el("summary", {}, label !== "" ? el("span", { class: "k" }, `${label} `) : null, el("span", { class: "note" }, size)));
+  const fill = () => {
+    if (d.dataset.filled) return;
+    d.dataset.filled = "1";
+    d.append(...entries.map(([k, x]) => tree(x, depth + 1, String(k), open && depth < 1)));
+  };
+  // Children are built when first opened, so huge requests stay fast.
+  if (d.open) fill(); else d.addEventListener("toggle", fill);
+  return d;
+}
+
+// --- start ------------------------------------------------------------------
+
+$("#startCmd").textContent = `ANTHROPIC_BASE_URL=${location.origin} claude`;
+$("#filter").addEventListener("input", () => { listKey = ""; renderList(); });
+$("#onlyMessages").addEventListener("change", () => { listKey = ""; renderList(); });
+window.addEventListener("hashchange", () => { const id = location.hash.slice(1); if (id && id !== selected) select(id); });
+if (location.hash.length > 1) select(location.hash.slice(1));
+poll();
+setInterval(poll, 1500);
+</script>
+</body>
+</html>
