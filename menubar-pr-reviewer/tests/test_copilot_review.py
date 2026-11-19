@@ -2,6 +2,7 @@
 import http.client
 import json
 import subprocess
+import sys
 
 import pytest
 
@@ -242,6 +243,60 @@ HELP_CONFIG = """\
 def test_models_are_read_from_the_config_help():
     assert cr.parse_models(HELP_CONFIG) == ["claude-sonnet-5.5", "gpt-6.1-sol", "kimi-k3"]
     assert cr.parse_models("no models here") == []
+
+
+FAKE_ACP = """\
+import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {"protocolVersion": 1}
+    else:
+        os.makedirs(os.path.join(os.environ["STATE"], "1234abcd-0000"), exist_ok=True)  # as Copilot leaves it
+        result = {"sessionId": "1234abcd-0000", "models": {"currentModelId": "claude-sonnet-5.5", "availableModels": [
+            {"modelId": "auto", "name": "Auto"},
+            {"modelId": "claude-sonnet-5.5", "_meta": {"copilotEnablement": "enabled"}},
+            {"modelId": "gpt-6.2-sol", "_meta": {"copilotEnablement": "enabled"}},
+            {"modelId": "claude-fable-5.2", "_meta": {"copilotEnablement": "disabled"}},
+            {"modelId": "kimi-k3"}, "not a model"]}}
+    print(json.dumps({"note": "a notification first"}))
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+
+
+def test_only_the_models_my_license_allows_are_offered(tmp_path, monkeypatch):
+    """As Copilot's /model picker lists them: from a session it opens over ACP, with no prompt."""
+    copilot = tmp_path / "copilot"
+    copilot.write_text(f"#!{sys.executable}\n" + FAKE_ACP)
+    copilot.chmod(0o755)
+    state = tmp_path / "session-state"
+    state.mkdir()
+    (state / "other-session").mkdir()  # someone's real session
+    monkeypatch.setenv("STATE", str(state))
+    monkeypatch.setattr(cr, "SESSION_STATE", str(state))
+    monkeypatch.setattr(cr, "find_copilot", lambda: str(copilot))
+    monkeypatch.setattr(cr, "known_models", lambda: ["every", "model"])
+    assert cr.models() == ["claude-sonnet-5.5", "gpt-6.2-sol", "kimi-k3"]
+    assert sorted(p.name for p in state.iterdir()) == ["other-session"]  # the empty session it left is gone
+
+
+def test_without_acp_every_known_model_is_offered(tmp_path, monkeypatch):
+    copilot = tmp_path / "copilot"
+    copilot.write_text("#!/bin/sh\nexit 1\n")  # an older Copilot CLI, or not signed in
+    copilot.chmod(0o755)
+    monkeypatch.setattr(cr, "find_copilot", lambda: str(copilot))
+    monkeypatch.setattr(cr, "known_models", lambda: ["claude-sonnet-5.5", "claude-fable-5.2"])
+    assert cr.available_models(timeout=5) == []
+    assert cr.models() == ["claude-sonnet-5.5", "claude-fable-5.2"]
+
+
+def test_a_session_with_events_is_never_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(cr, "SESSION_STATE", str(tmp_path))
+    (tmp_path / "1234abcd-0000").mkdir()
+    (tmp_path / "1234abcd-0000" / "events.jsonl").write_text("{}\n")
+    cr.remove_empty_session("1234abcd-0000")
+    cr.remove_empty_session("../1234abcd-0000")
+    assert (tmp_path / "1234abcd-0000" / "events.jsonl").exists()
 
 
 def test_default_model_is_copilots_own_setting(tmp_path, monkeypatch):

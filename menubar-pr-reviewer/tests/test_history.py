@@ -144,3 +144,22 @@ def test_the_app_logs_credits_per_model(app, monkeypatch):
     assert [(e["models"], e["model"]) for e in logged] == [
         ([["claude-opus-5.5", 8.0], ["x", 4]], "auto"), (["claude-sonnet-5.5"], "auto")]
     assert history.review_models(dict(logged[1], credits=12.0)) == [("claude-sonnet-5.5", 12.0)]
+
+
+def test_explanations_and_rechecks_count_in_the_spending_but_arent_reviews():
+    events = [
+        review("acme/web#1", (10, 9), 10, comments=2, model="claude-sonnet-5.5", models=[["claude-sonnet-5.5", 10]]),
+        {"event": "explain", "key": "acme/web#1", "at": at((10, 9), 11), "credits": 0.5, "status": "done",
+         "agents": [["Explanations", 0.5]], "models": [["gpt-6.2-sol", 0.5]], "model": "gpt-6.2-sol"},
+        {"event": "explain", "key": "acme/web#1", "at": at((10, 9), 11), "credits": 0.75, "status": "done",
+         "agents": [["Explanations", 0.75]], "models": [["gpt-6.2-sol", 0.75]], "model": "gpt-6.2-sol"},
+        {"event": "recheck", "key": "acme/web#1", "at": at((10, 9), 12), "credits": 2, "status": "done",
+         "agents": [["Verification", 2]], "models": [["claude-sonnet-5.5", 2]], "model": "claude-sonnet-5.5"},
+    ]
+    assert history.spending(events, NOW)[0] == ("Today", 13.25, 1)
+    assert dict(history.by_agent(events, 0))["Explanations"] == 1.25
+    assert dict(history.by_model(events, 0)) == {"claude-sonnet-5.5": 12, "gpt-6.2-sol": 1.25}
+    assert [e["event"] for e in history.with_model(events, "gpt-6.2-sol")] == ["explain", "explain"]
+    pr, = history.by_pr(events)
+    assert pr["credits"] == 13.25
+    assert history.round_text(pr["rounds"][0]).endswith("2 explanations (1.2 AIC), 1 re-check (2.0 AIC)")

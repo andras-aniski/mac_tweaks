@@ -4,11 +4,11 @@ import os
 
 import pytest
 
-import claude_explain
 import copilot_review
+import explainer
 import past_reviews
 import pr_reviewer as m
-from conftest import NOW, key, load, make_pr
+from conftest import NOW, key, load, make_pr, write_explanation
 
 COMMENTS = [
     {"id": 0, "severity": "MUST-FIX", "title": "A price of 0 is lost", "path": "src/total.ts", "line": 2,
@@ -27,14 +27,14 @@ DIFF = """diff --git a/src/total.ts b/src/total.ts
 
 
 def explained(comment):
-    return {"status": "done", "model": "sonnet", "effort": "medium", "context": "auto", "started": NOW,
-            "hash": claude_explain.comment_hash(comment), "answer_model": "Sonnet 5.5", "seconds": 41.8,
-            "verdict": "partly"}
+    return {"status": "done", "model": None, "model_used": "claude-opus-5.5", "effort": "medium",
+            "context": "default", "started": NOW, "session": "e0", "hash": explainer.comment_hash(comment),
+            "answer_model": "claude-opus-5.5", "seconds": 41.8, "credits": 0.6, "verdict": "partly"}
 
 
 @pytest.fixture
 def finished(app):
-    """A finished review of acme/web#1 with two comments, the first of them explained by Claude."""
+    """A finished review of acme/web#1 with two comments, the first of them explained."""
     load(app, make_pr(1, ready_h=5))
     workdir = m.review_dir(key(1))
     os.makedirs(os.path.join(workdir, "context"))
@@ -42,15 +42,11 @@ def finished(app):
         f.write(DIFF)
     copilot_review.save_result(workdir, {"summary": "Looks fine.", "summary_edited": False,
                                          "comments": [dict(c) for c in COMMENTS], "rejected": []})
-    path = claude_explain.output_path(workdir, "0")
-    os.makedirs(os.path.dirname(path))
-    with open(path, "w") as f:
-        json.dump({"subtype": "success", "is_error": False, "duration_ms": 41800, "modelUsage": {},
-                   "result": "**Concern:** It's overstated.\n\n0 counts as missing.\n\n**Verdict:** partly correct"}, f)
+    write_explanation(workdir, "0", "**Concern:** It's overstated.\n\n0 counts as missing.\n\n**Verdict:** partly correct")
     app.state["reviews"][key(1)] = {
         "status": "done", "session": "s1", "head": "abc", "started": NOW, "comments": 2, "title": "PR 1",
         "author": "ann", "credits": {"total": 12.5, "agents": [["Main", 12.5]]},
-        "explains": {"0": explained(COMMENTS[0])},
+        "explains": {"0": explained(COMMENTS[0])}, "spent": {"explain": [2, 1.1], "recheck": [1, 3.0]},
     }
     return workdir
 
@@ -68,9 +64,10 @@ def test_a_pushed_review_keeps_its_comments_explanations_and_code(app, finished)
     assert review["result"]["summary"] == "Looks fine."
     assert review["pushed"] == [0] and review["summary_pushed"] and not review["approved"]
     assert review["credits"]["total"] == 12.5
+    assert review["spent"] == {"explain": [2, 1.1], "recheck": [1, 3.0]}  # every run, for the window's total
     info = review["explanations"]["0"]
     assert info["text"] == "0 counts as missing." and info["verdict"] == "partly"
-    assert info["concern"] == "It's overstated." and "Sonnet 5.5" in info["meta"]
+    assert info["concern"] == "It's overstated." and "claude-opus-5.5" in info["meta"]
     assert "1" not in review["explanations"]  # never explained
     code = past_reviews.code_map(review["code"])
     assert any("price || sale" in text for _, _, text in code[("src/total.ts", 2)])
@@ -123,7 +120,7 @@ def test_edits_are_kept_and_an_explanation_of_the_old_text_says_so(app, finished
 
 def test_explanations_and_rechecks_still_running_arent_kept_as_running(app, finished, monkeypatch):
     monkeypatch.setattr(copilot_review, "stop", lambda pid: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda workdir, remove=True: None)
+    monkeypatch.setattr(explainer, "release_checkout", lambda workdir, remove=True: None)
     job = app.state["reviews"][key(1)]
     job["explains"]["1"] = dict(explained(COMMENTS[1]), status="running", pid=1)
     job["rechecks"] = {"0": {"status": "running", "pid": 2, "session": "r", "started": NOW}}

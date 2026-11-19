@@ -1,4 +1,5 @@
 """Shared fixtures: the app on a scratch config folder, with no menu, no network and no background threads."""
+import json
 import os
 import sys
 import time
@@ -7,6 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import explainer  # noqa: E402
 import pr_reviewer as m  # noqa: E402
 
 NOW = time.time()
@@ -83,7 +85,12 @@ def no_dialogs(monkeypatch):
 def fake_pids(monkeypatch):
     """The pids in the tests' state are made up: after a restart they count as the runs the app started."""
     monkeypatch.setattr(m.copilot_review, "started_as", lambda pid, marker: bool(pid))
-    monkeypatch.setattr(m.copilot_review, "start_time", lambda pid: f"started {pid}" if pid else None)
+
+
+@pytest.fixture(autouse=True)
+def no_sessions(tmp_path, monkeypatch):
+    """Copilot's session events, for the AI credits, come from a scratch folder, never the real one."""
+    monkeypatch.setattr(m.copilot_review, "SESSION_STATE", str(tmp_path / "session-state"))
 
 
 @pytest.fixture(autouse=True)
@@ -124,3 +131,15 @@ def groups(app):
     to_review, reviewed, ignored, approved = app._groups()
     return {name: [int(k.split("#")[1]) for k in group] for name, group in
             (("to review", to_review), ("reviewed", reviewed), ("ignored", ignored), ("approved", approved))}
+
+
+def write_explanation(workdir, cid, text, model="claude-opus-5.5", events=None):
+    """An explanation's Copilot run ends, its last message this text, as Copilot logs it. events: the log's
+    events instead."""
+    files = explainer.explain_dir(workdir, cid)
+    os.makedirs(files, exist_ok=True)
+    if events is None:
+        events = [{"type": "assistant.message", "data": {"content": "I'll read the code.", "toolRequests": [{}]}},
+                  {"type": "assistant.message", "data": {"content": text, "model": model, "toolRequests": []}}]
+    with open(os.path.join(files, "copilot.log"), "w") as f:
+        f.writelines(json.dumps(e) + "\n" for e in events)

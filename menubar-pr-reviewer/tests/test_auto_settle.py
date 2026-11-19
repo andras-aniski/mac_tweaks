@@ -5,11 +5,11 @@ import os
 
 import pytest
 
-import claude_explain
 import copilot_review
+import explainer
 import flow
 import pr_reviewer as m
-from conftest import HOUR, NOW, key, load, make_pr
+from conftest import HOUR, NOW, key, load, make_pr, write_explanation
 
 COMMENTS = [
     {"severity": "MUST-FIX", "title": "Sale price 0", "path": "a.ts", "line": 1, "body": "Use ??.", "source": "code"},
@@ -29,7 +29,7 @@ class FakeProc:
 
 @pytest.fixture
 def review(app, monkeypatch):
-    """A finished review of acme/web#1 with two comments, nothing explained yet; Claude, Copilot and the checkout
+    """A finished review of acme/web#1 with two comments, nothing explained yet; the explainer, Copilot and the checkout
     stubbed. Returns what was started: [("explain" or "recheck", comment id)]."""
     load(app, make_pr(1, ready_h=5))
     app.state["reviews"][key(1)] = {"status": "done", "session": "s", "head": "abc", "started": NOW, "comments": 2,
@@ -39,8 +39,8 @@ def review(app, monkeypatch):
     with open(os.path.join(workdir, "result.json"), "w") as f:
         json.dump({"summary": "S", "comments": COMMENTS}, f)
     started = []
-    monkeypatch.setattr(claude_explain, "acquire_checkout", lambda *args: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args, **kwargs: None)
+    monkeypatch.setattr(explainer, "acquire_checkout", lambda *args: None)
+    monkeypatch.setattr(explainer, "release_checkout", lambda *args, **kwargs: None)
 
     def start(key, workdir, cid, *args, **kwargs):
         started.append(("explain", cid))
@@ -50,7 +50,7 @@ def review(app, monkeypatch):
         started.append(("recheck", cid))
         return FakeProc()
 
-    monkeypatch.setattr(claude_explain, "start", start)
+    monkeypatch.setattr(explainer, "start", start)
     monkeypatch.setattr(copilot_review, "start_recheck", start_recheck)
     monkeypatch.setattr(copilot_review, "credits", lambda files, session: {
         "total": 2.5, "agents": [("Verification", 2.5)], "tokens": 900, "models": [("gpt-5.5", 2.5)]})
@@ -70,10 +70,8 @@ def write(path, data):
 
 
 def explained(app, verdict, cid="0"):
-    """Claude's explanation of the comment ends, with this verdict."""
-    write(claude_explain.output_path(m.review_dir(key(1)), cid), {
-        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
-        "result": f"**What's wrong**: something.\n\nVerdict: {verdict}"})
+    """The explanation of the comment ends, with this verdict."""
+    write_explanation(m.review_dir(key(1)), cid, f"**What's wrong**: something.\n\nVerdict: {verdict}")
     app.explain_procs[(key(1), cid)].code = 0
     app._check_explains()
 
@@ -146,7 +144,7 @@ def test_both_go_on_until_they_agree(app, review):
     explained(app, "incorrect")
     assert button(app) == "Re-checking…"
     rechecked(app, KEPT)
-    assert review[-1] == ("explain", "0")  # Claude answers Copilot's reason
+    assert review[-1] == ("explain", "0")  # the explainer answers Copilot's reason
     assert button(app) == "Explaining (2)…"
     explained(app, "partly correct")
     assert button(app) == "Re-checking (2)…"
@@ -154,8 +152,8 @@ def test_both_go_on_until_they_agree(app, review):
                     "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
     assert button(app) == "Explaining (3)…"  # the new text
     explained(app, "correct")
-    assert trail(app) == ["Copilot", "Claude: incorrect", "Copilot kept it", "Claude: partly correct",
-                          "Copilot corrected it", "Claude agrees"]
+    assert trail(app) == ["Copilot", "Explainer: incorrect", "Copilot kept it", "Explainer: partly correct",
+                          "Copilot corrected it", "Explainer agrees"]
     assert button(app) == "Ready to comment"
     assert review == [("explain", "0"), ("explain", "1"), ("recheck", "0"), ("explain", "0"), ("recheck", "0"),
                       ("explain", "0")]
@@ -177,7 +175,7 @@ def test_the_rechecks_stop_after_some_rounds(app, review):
     for _ in range(flow.AUTO_ROUNDS):
         explained(app, "partly correct")
         rechecked(app, KEPT)
-    explained(app, "partly correct")  # Claude answers the last round, then it's my turn
+    explained(app, "partly correct")  # the explainer answers the last round, then it's my turn
     assert sum(1 for kind, _ in review if kind == "recheck") == flow.AUTO_ROUNDS
     comment = copilot_review.read_result(m.review_dir(key(1)))["comments"][0]
     st = flow.state(app.explanation(key(1), "s", comment))
@@ -186,7 +184,7 @@ def test_the_rechecks_stop_after_some_rounds(app, review):
 
 def test_a_failure_isnt_tried_again(app, review):
     turn_on(app, explain=True, recheck=True)
-    app._explain_failed(key(1), "s", "0", "Claude isn't installed")
+    app._explain_failed(key(1), "s", "0", "Copilot CLI not found")
     explained(app, "incorrect", "1")
     app._recheck_failed(key(1), "s", "1", "Couldn't check out the PR's code")
     review.clear()
@@ -233,10 +231,16 @@ def test_a_step_that_ends_right_after_the_app_starts_goes_on(app, review):
 
 
 def test_no_recheck_over_budget(app, review, monkeypatch):
-    monkeypatch.setattr(app, "_over_budget", lambda: True)
     turn_on(app, explain=True, recheck=True)
+    monkeypatch.setattr(app, "_over_budget", lambda: True)  # the explanation used it up
     explained(app, "incorrect")
     assert ("recheck", "0") not in review
+
+
+def test_no_explanation_over_budget(app, review, monkeypatch):
+    monkeypatch.setattr(app, "_over_budget", lambda: True)
+    turn_on(app, explain=True, recheck=True)
+    assert review == [] and not app.state["reviews"][key(1)].get("explains")
 
 
 @pytest.fixture
@@ -260,7 +264,7 @@ def test_an_automatic_push_waits_until_they_agree(app, review, acted):
     rechecked(app, {"verdict": "corrected", "reason": "Only the guard is untested.", "severity": "nit",
                     "title": "Guard untested", "body": "The guard on `a.ts:1` has no test."})
     app._automate()
-    assert acted == []  # Claude explains the new text
+    assert acted == []  # the explainer explains the new text
     explained(app, "correct")
     app._automate()
     assert acted == ["push"]

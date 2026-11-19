@@ -6,9 +6,11 @@ import difflib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -140,7 +142,14 @@ def parse_models(help_text):
 
 
 def models():
-    """The models Copilot CLI offers; [] if it can't tell. It has no command that lists only those."""
+    """The models Copilot CLI offers me, as its /model picker lists them: the ones my license and my organization's
+    policies allow. When it can't tell, every model it knows (`copilot help config`), available or not; [] if
+    neither works."""
+    return available_models() or known_models()
+
+
+def known_models():
+    """Every model Copilot CLI knows, available to me or not, from `copilot help config`; [] if it can't tell."""
     copilot = find_copilot()
     if not copilot:
         return []
@@ -149,6 +158,93 @@ def models():
     except (OSError, subprocess.TimeoutExpired):
         return []
     return parse_models(out.stdout)
+
+
+def available_models(timeout=30):
+    """The models I can use, without "auto", or [] if it can't tell: from a session Copilot CLI opens over ACP
+    (`copilot --acp`), which lists them. No prompt goes to it, so it costs nothing. It runs in an empty folder, and
+    the empty session it leaves is removed."""
+    copilot = find_copilot()
+    if not copilot:
+        return []
+    folder = tempfile.mkdtemp(prefix="prr-models-")
+    session = None
+    try:
+        # unbuffered: a reply read ahead into a buffer would be invisible to select()
+        proc = subprocess.Popen([copilot, "--acp", "--disable-builtin-mcps"], cwd=folder, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                env={k: v for k, v in os.environ.items() if k != "COPILOT_ALLOW_ALL"})
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)
+        return []
+    try:
+        end = time.time() + timeout
+        replies = _acp_requests(proc, end, [
+            ("initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
+            ("session/new", {"cwd": folder, "mcpServers": []}),
+        ])
+        result = (replies[-1] or {}).get("result") if len(replies) == 2 else None
+        if not isinstance(result, dict):
+            return []
+        session = result.get("sessionId")
+        return parse_acp_models(result)
+    except (OSError, ValueError):
+        return []
+    finally:
+        proc.kill()
+        proc.wait()
+        shutil.rmtree(folder, ignore_errors=True)
+        remove_empty_session(session)
+
+
+def _acp_requests(proc, end, requests):
+    """Send JSON-RPC requests to an ACP agent one by one; returns each one's reply, until one has none by end."""
+    replies = []
+    for i, (method, params) in enumerate(requests, start=1):
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n").encode())
+        proc.stdin.flush()
+        reply = None
+        while reply is None and time.time() < end:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, min(1.0, end - time.time())))
+            if not ready:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                return replies  # it exited
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == i:
+                reply = message
+        if reply is None:
+            break
+        replies.append(reply)
+    return replies
+
+
+def parse_acp_models(result):
+    """The model ids an ACP session/new result lists as available, in its order, without "auto" and without the
+    ones whose Copilot enablement says they're off."""
+    listed = ((result.get("models") or {}) if isinstance(result.get("models"), dict) else {}).get("availableModels")
+    found = []
+    for m in listed if isinstance(listed, list) else []:
+        if not isinstance(m, dict) or not isinstance(m.get("modelId"), str):
+            continue
+        meta = m.get("_meta") if isinstance(m.get("_meta"), dict) else {}
+        if m["modelId"] != "auto" and meta.get("copilotEnablement", "enabled") == "enabled" \
+                and m["modelId"] not in found:
+            found.append(m["modelId"])
+    return found
+
+
+def remove_empty_session(session):
+    """Remove the folder an ACP session left in Copilot's session state, if nothing happened in it."""
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-f-]{8,}", session):
+        return
+    folder = os.path.join(SESSION_STATE, session)
+    if os.path.isdir(folder) and not os.path.islink(folder) and not os.path.exists(os.path.join(folder, "events.jsonl")):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def default_model():
@@ -607,7 +703,7 @@ def prepare(key, workdir, clones_dir, token, admins=()):
 
 
 def seal(checkout):
-    """Once the PR's code is checked out, before Copilot or Claude reads it: no folder in it is a repository of its
+    """Once the PR's code is checked out, before Copilot reads it: no folder in it is a repository of its
     own (unrepo), and its .git is read-only. Copilot's allowed git commands can write a file (git log --output=), and
     a .git/config, or a .git/commondir pointing at the PR's files, of the PR's choice would run a program on the
     next git diff (diff.external, textconv, ...). Reading git needs no write: an index refresh is skipped."""
@@ -644,8 +740,8 @@ def unrepo(checkout):
 
 
 def remove_planted(workdir):
-    """Instructions an earlier run in the review folder may have written there for the next one to load, Copilot's
-    or Claude's, which both run in it."""
+    """Instructions an earlier run in the review folder may have written there for the next one to load: reviews,
+    re-checks and explanations all run in it."""
     for planted in PLANTED:
         remove(os.path.join(workdir, planted))
 
@@ -714,10 +810,11 @@ def start(key, workdir, session_id, base, model=None, effort=None, context=None,
 
 
 def launch(prompt, workdir, files, session_id, name, output, model=None, effort=None, context=None,
-           max_ai_credits=None):
+           max_ai_credits=None, agents=True):
     """Run Copilot headless on a prompt, in the review folder, locked down as reviews are. files: the folder for its
     log (copilot.log), usage.json and transcript (session.md), and its own copy of the agents. output: the one file
-    it may write."""
+    it may write, None for none: its answer is its last message, see final_message(). agents: whether it gets the
+    subagents."""
     copilot = find_copilot()
     if not copilot:
         raise RuntimeError("Copilot CLI not found; install it with `brew install copilot-cli`")
@@ -737,19 +834,20 @@ def launch(prompt, workdir, files, session_id, name, output, model=None, effort=
             os.remove(os.path.join(files, written))
     # The sandbox can write in the folders it's given: each run gets a copy of the agents, so nothing a run writes
     # reaches the next one, and the app reads its prompts from the original.
-    agents = os.path.join(files, "copilot")
-    remove(agents)
-    shutil.copytree(COPILOT_DIR, agents, ignore=shutil.ignore_patterns("__pycache__"))
+    copy = os.path.join(files, "copilot")
+    remove(copy)
+    if agents:
+        shutil.copytree(COPILOT_DIR, copy, ignore=shutil.ignore_patterns("__pycache__"))
     remove_planted(workdir)
     cmd = [
         copilot, "-p", prompt,
         "--no-ask-user", "--disable-builtin-mcps", "--sandbox", "--disallow-temp-dir",
-        "--add-dir", agents,
+        *(["--add-dir", copy] if agents else []),
         "--session-id", session_id, "--name", name,
         "--output-format", "json",
         "--usage-output-file", os.path.join(files, "usage.json"),
         "--share", os.path.join(files, "session.md"),
-        f"--allow-tool=write({output})",
+        *([f"--allow-tool=write({output})"] if output else []),
     ]
     cmd += [f"--allow-tool=shell({command})" for command in ALLOWED_SHELL]
     cmd += [f"--deny-tool={tool}" for tool in DENIED_TOOLS]
@@ -945,7 +1043,7 @@ def recheck_dir(workdir, cid):
 
 
 def recheck_prompt(key, comment, concerns, output):
-    """The prompt for a re-check of one comment, with the concerns of Claude's explanation of it."""
+    """The prompt for a re-check of one comment, with the concerns of the explanation of it."""
     finding = {k: comment[k] for k in ("severity", "title", "path", "line", "body", "source")}
     with open(RECHECK_PROMPT_PATH) as f:
         prompt = f.read()
@@ -956,7 +1054,7 @@ def recheck_prompt(key, comment, concerns, output):
 
 
 def start_recheck(key, workdir, cid, session_id, comment, concerns, model=None, effort=None, context=None):
-    """Have Copilot's verifier check one comment again, against Claude's concerns about it. Needs the checkout.
+    """Have Copilot's verifier check one comment again, against the explainer's concerns about it. Needs the checkout.
     Its verdict goes to recheck_dir()/verdict.json; returns the Popen."""
     files = recheck_dir(workdir, cid)
     if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
@@ -999,7 +1097,7 @@ def apply_recheck(result, cid, outcome):
     comment = next((c for c in result["comments"] if str(c["id"]) == str(cid)), None)
     if comment is None:
         return None
-    note = (outcome["reason"] + " " if outcome["reason"] else "") + "(Re-checked after Claude's explanation.)"
+    note = (outcome["reason"] + " " if outcome["reason"] else "") + "(Re-checked after the explanation.)"
     if outcome["verdict"] == "rejected":
         result["comments"].remove(comment)
         result["rejected"].append({"title": comment["title"], "source": comment["source"],
@@ -1034,21 +1132,6 @@ def started_as(pid, marker):
     except (OSError, subprocess.SubprocessError):
         return True  # can't tell: as before
     return marker in out.stdout
-
-
-def start_time(pid):
-    """When pid started, as ps says it: with the pid, it names one process, as no two have both. None if unknown."""
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return out.stdout.strip() or None
-
-
-def started_then(pid, started):
-    """Whether pid is still the process that start_time() said started then. For a run whose command line has
-    nothing of its own to tell it by, e.g. Claude's."""
-    return bool(pid and started) and start_time(pid) == started  # when ps can't say, not ours: never signalled
 
 
 def alive(pid):
@@ -1254,6 +1337,30 @@ def why_no_result(workdir):
     except FileNotFoundError:
         pass
     return error or ": ".join(printed) or None, said[:600] if said else None
+
+
+def final_message(files):
+    """(the text, the model) of Copilot's last message in a run's log, the orchestrator's, not a subagent's report;
+    None when it has none. A message that also calls tools is one on the way, not the answer."""
+    found = None
+    try:
+        with open(os.path.join(files, "copilot.log"), errors="ignore") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "assistant.message" or event.get("agentId"):
+                    continue
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                content = data.get("content")
+                if data.get("parentToolCallId") or data.get("toolRequests") or not isinstance(content, str):
+                    continue
+                if content.strip():
+                    found = (content.strip(), data.get("model") if isinstance(data.get("model"), str) else None)
+    except FileNotFoundError:
+        pass
+    return found
 
 
 def _events(session_id):

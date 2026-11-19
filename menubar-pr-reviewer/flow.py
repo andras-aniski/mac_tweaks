@@ -1,5 +1,6 @@
-"""Where a comment is in the loop that settles it: Copilot wrote it, Claude explains it, and when Claude disagrees,
-Copilot re-checks it and Claude explains it again, until both agree or Copilot drops it.
+"""Where a comment is in the loop that settles it: Copilot wrote it, the explainer (Copilot too, with a model of its
+own) explains it, and when it disagrees, Copilot re-checks it and the explainer explains it again, until both agree or
+Copilot drops it.
 
 Works on what PRReviewerApp.explanation returns for a comment (its "steps", "status", "verdict", "stale",
 "recheck"), so the review window and its tests share it, and past reviews read the same way.
@@ -7,8 +8,10 @@ Works on what PRReviewerApp.explanation returns for a comment (its "steps", "sta
 
 BUSY, YOU, DONE = "busy", "you", "done"
 
-CLAUDE = {"correct": ("Claude agrees", "green"), "partly": ("Claude: partly correct", "amber"),
-          "incorrect": ("Claude: incorrect", "red"), None: ("Claude: no verdict", "gray")}
+EXPLAINER = "explainer"  # who took a step; "claude" in steps from when Claude Code explained the comments
+EXPLAINERS = (EXPLAINER, "claude")
+EXPLAINED = {"correct": ("Explainer agrees", "green"), "partly": ("Explainer: partly correct", "amber"),
+             "incorrect": ("Explainer: incorrect", "red"), None: ("Explainer: no verdict", "gray")}
 COPILOT = {"kept": ("Copilot kept it", "plain"), "corrected": ("Copilot corrected it", "plain"),
            "dropped": ("Copilot dropped it", "red"), "gone": ("Copilot: the comment was gone", "gray")}
 LONG = 8  # steps shown in full; a longer trail keeps the first and the latest ones
@@ -16,14 +19,14 @@ AUTO_ROUNDS = 5  # re-checks the automatic loop runs on a comment; after that it
 
 
 def steps(info):
-    """The steps done so far, oldest first: {"who": "claude", "verdict"}, {"who": "copilot", "outcome"} or
+    """The steps done so far, oldest first: {"who": "explainer", "verdict"}, {"who": "copilot", "outcome"} or
     {"who": "you"} (an edit). From info["steps"]; for an explanation and a re-check made before steps were kept,
     from those two, in the order they finished."""
     if info.get("steps"):
         return info["steps"]
     found = []
     if info.get("status") == "done":
-        found.append((info.get("finished") or 0, 0, {"who": "claude", "verdict": info.get("verdict")}))
+        found.append((info.get("finished") or 0, 0, {"who": EXPLAINER, "verdict": info.get("verdict")}))
     recheck = info.get("recheck") or {}
     if recheck.get("status") == "done":
         found.append((recheck.get("finished") or 0, 1, {"who": "copilot", "outcome": recheck.get("outcome")}))
@@ -32,8 +35,8 @@ def steps(info):
 
 def label(step):
     """(text, tone) of a step: tone is green, amber, red, gray or plain."""
-    if step["who"] == "claude":
-        return CLAUDE.get(step.get("verdict"), CLAUDE[None])
+    if step["who"] in EXPLAINERS:
+        return EXPLAINED.get(step.get("verdict"), EXPLAINED[None])
     if step["who"] == "copilot":
         return COPILOT.get(step.get("outcome"), COPILOT["gone"])
     return "you edited it", "plain"
@@ -55,9 +58,9 @@ def trail(info, edited=False, latest=False):
 
 
 def state(info, gone=False, past=False, edited=False):
-    """Where the comment is now: {"kind": busy (Claude or Copilot is at work), you (your turn), done, or None (a
-    past review left unsettled), "text": what its trail says, "why": a sentence for the pane, on what's going on
-    and what to do, "action": explain or recheck when it's your turn, "title": the title of the button or link that
+    """Where the comment is now: {"kind": busy (the explainer or the re-check is at work), you (your turn), done, or
+    None (a past review left unsettled), "text": what its trail says, "why": a sentence for the pane, on what's going
+    on and what to do, "action": explain or recheck when it's your turn, "title": the title of the button or link that
     takes it, "round": the re-check it would be, from 1, "auto": whether the automatic loop may take the step: not
     to retry a failure, nor after an explanation without a verdict}."""
     done = steps(info)
@@ -77,10 +80,10 @@ def state(info, gone=False, past=False, edited=False):
                 "auto": False}
 
     if recheck.get("status") in ("preparing", "running"):
-        return other(BUSY, "Copilot re-checking…", "Copilot is checking Claude's concerns against the code. Wait for "
-                     "its verdict: it keeps, corrects or drops the comment.")
+        return other(BUSY, "Copilot re-checking…", "Copilot is checking the explainer's concerns against the code. "
+                     "Wait for its verdict: it keeps, corrects or drops the comment.")
     if status in ("preparing", "running"):
-        return other(BUSY, "Claude explaining…", "Claude is reading the PR and the code around this comment. Wait "
+        return other(BUSY, "Explaining…", "The explainer is reading the PR and the code around this comment. Wait "
                      "for its verdict; it takes a minute or two. You can look at other comments meanwhile.")
     if gone:
         dropped = last and last.get("outcome") == "dropped"
@@ -88,29 +91,29 @@ def state(info, gone=False, past=False, edited=False):
                      "Copilot dropped the comment: it won't be pushed." if dropped
                      else "The comment is no longer in the review.")
     if status == "done" and not info.get("stale") and verdict == "correct":
-        writer = next((s for s in reversed(done) if s["who"] != "claude"), None)  # who wrote what Claude read
+        writer = next((s for s in reversed(done) if s["who"] not in EXPLAINERS), None)  # who wrote what it read
         mine = writer["who"] == "you" if writer else edited
-        return other(DONE, "Claude agrees with your edit" if mine else "both agree",
-                     "Claude agrees with your edit. Nothing left to do." if mine
-                     else "Claude agrees with the comment as Copilot left it. Nothing left to do.")
+        return other(DONE, "Explainer agrees with your edit" if mine else "both agree",
+                     "The explainer agrees with your edit. Nothing left to do." if mine
+                     else "The explainer agrees with the comment as Copilot left it. Nothing left to do.")
     if past:
         return other(None, "")
     if status is None:
-        return you("not explained yet", "explain", "Claude hasn't explained this comment yet.", "Explain")
+        return you("not explained yet", "explain", "This comment hasn't been explained yet.", "Explain")
     if status == "failed":
         return you("the explanation failed", "explain", "The explanation failed: try it again.", auto=False)
     if info.get("stale"):
         if last and last["who"] == "copilot" and last.get("outcome") == "corrected":
-            return you("", "explain", "Copilot corrected the comment: have Claude check the new text.")
-        return you("edited since the explanation", "explain", "You edited the comment after Claude explained it.")
+            return you("", "explain", "Copilot corrected the comment: have the explainer check the new text.")
+        return you("edited since the explanation", "explain", "You edited the comment after it was explained.")
     if not verdict:
-        return you("no verdict", "explain", "Claude's explanation ends without a verdict.", auto=False)
+        return you("no verdict", "explain", "The explanation ends without a verdict.", auto=False)
     # after the checks above: a re-check needs an explanation of the comment as it is now
     if recheck.get("status") == "failed" and (recheck.get("finished") or 0) >= (info.get("finished") or 0):
         return you("the re-check failed", "recheck", "Copilot's re-check failed: try it again.", auto=False)
     if last and last["who"] == "copilot" and last.get("outcome") == "kept":
-        return you("", "explain", "Copilot kept the comment: have Claude answer its reason.")
-    return you("", "recheck", "Claude disagrees with the comment: have Copilot check Claude's concerns.")
+        return you("", "explain", "Copilot kept the comment: have the explainer answer its reason.")
+    return you("", "recheck", "The explainer disagrees with the comment: have Copilot check its concerns.")
 
 
 def auto_step(st, explain=False, recheck=False):

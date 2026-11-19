@@ -4,12 +4,11 @@ import os
 
 import pytest
 
-import claude_explain
 import copilot_review
 import history
 import past_reviews
 import pr_reviewer as m
-from conftest import NOW, groups, key, load, make_pr
+from conftest import NOW, groups, key, load, make_pr, write_explanation
 from test_auto_settle import explained, review, turn_on, write  # noqa: F401  (review: a fixture)
 
 
@@ -466,10 +465,11 @@ def test_credits_that_cant_be_read_fall_back_to_the_last_checkpoint(monkeypatch)
     assert spent["total"] == 3.5 and spent["error"]
 
 
-def test_an_explanation_whose_output_isnt_an_object_fails_without_stopping_the_tick(app, review):  # noqa: F811
+def test_an_explanation_whose_log_is_garbled_fails_without_stopping_the_tick(app, review):  # noqa: F811
     comment = copilot_review.read_result(m.review_dir(key(1)))["comments"][0]
     app.explain(key(1), "s", comment)
-    write(claude_explain.output_path(m.review_dir(key(1)), "0"), [])
+    write_explanation(m.review_dir(key(1)), "0", "", events=[[], None, "caf\u00e9", {"type": "assistant.message",
+                                                                                    "data": "not an object"}])
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
     assert app.state["reviews"][key(1)]["explains"]["0"]["status"] == "failed"

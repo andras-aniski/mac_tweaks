@@ -59,31 +59,29 @@ FIELDS = (  # name, label, width (None: the whole column), unit
     ("wait", "Wait before reviewing", 60, "minutes"),
 )
 MODEL_W = 280
+EFFORTS = [("none", "None"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High"),
+           ("xhigh", "Extra high"), ("max", "Max")]
+CONTEXTS = [("default", "Standard"), ("long_context", "Long context")]
 OPTIONS = (  # config key, label, [(value, title)]: the pop-ups under Review model
-    ("copilot_effort", "Thinking effort", [("none", "None"), ("minimal", "Minimal"), ("low", "Low"),
-                                           ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"),
-                                           ("max", "Max")]),
-    ("copilot_context", "Context window", [("default", "Standard"), ("long_context", "Long context")]),
+    ("copilot_effort", "Thinking effort", EFFORTS),
+    ("copilot_context", "Context window", CONTEXTS),
 )
 AUTHOR_FILTERS = [("none", "None: everyone's PRs"), ("allow", "Allow list: only PRs by"),
                   ("block", "Block list: skip PRs by")]  # the pop-up above the two lists
-CLAUDE_OPTIONS = (  # the same, under Explanations
-    ("claude_model", "Claude model", [("default", "Claude Code default"), ("fable", "Fable"), ("opus", "Opus"),
-                                      ("sonnet", "Sonnet"), ("haiku", "Haiku")]),
-    ("claude_effort", "Thinking effort", [("low", "Low"), ("medium", "Medium"), ("high", "High"),
-                                          ("xhigh", "Extra high"), ("max", "Max")]),
-    ("claude_context", "Context window", [("auto", "1M (full)"), ("500k", "500K"), ("200k", "200K")]),
+EXPLAIN_OPTIONS = (  # the same, under Explain model
+    ("explain_effort", "Thinking effort", EFFORTS),
+    ("explain_context", "Context window", CONTEXTS),
 )
 
 AUTOMATION = (  # in the order a review goes through them
     ("review", "Review automatically", "PRs in To review, once the wait is over"),
     ("explain", "Explain comments automatically",
-     "Finished reviews' comments without a current explanation, also after a re-check or an edit"),
+     "Finished reviews' comments without a current explanation, also after a re-check or an edit, on AI credits"),
     ("recheck", "Re-check with Copilot automatically",
-     f"When Claude disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, on AI credits. With both on: until "
-     "they agree"),
+     f"When the explainer disagrees, up to {flow.AUTO_ROUNDS} rounds per comment, on AI credits. With both on: "
+     "until they agree"),
     ("push", "Push comments automatically",
-     "An automatic review's comments, once Claude agrees with every one. Needs Explain and Re-check on"),
+     "An automatic review's comments, once the explainer agrees with every one. Needs Explain and Re-check on"),
     ("approve", "Approve when there are no comments",
      "Finished reviews in To review that found nothing, or whose comments Copilot all dropped"),
 )
@@ -143,8 +141,7 @@ class SettingsWindow:
         """actions: the app. It has track_repo(text) and set_poll / set_wait / set_budget(text), which return an
         error message or None, set_authors(name, text), set_author_filter(mode), set_admins(key, text), remove_repo(key),
         set_automation(name, on), set_model(model or None), set_review_option(key, value), set_agent(name, on),
-        which returns an error message or None, set_agent_color(name, rgb), set_claude_account(folder or None) and
-        show_prompt(_)."""
+        which returns an error message or None, set_agent_color(name, rgb) and show_prompt(_)."""
         self.actions = actions
         self.targets = []  # AppKit doesn't retain targets
         self.dirty = set()  # fields typed in but not committed yet: update() leaves them alone
@@ -153,8 +150,7 @@ class SettingsWindow:
         self.config = self.repos = None
         self.month_spent, self.budget_share = 0.0, None
         self.models = (None, [])  # (Copilot's default model or None, the models it offers)
-        self.model_values = None  # per item of the pop-up: the model id, None for the default, "-" for a separator
-        self.accounts = []  # [(Claude config folder or None for the default, label)]
+        self.model_values = {}  # per pop-up, per item: the model id, None for the default, "-" for a separator
         self.colors = {}  # the checks' colours, {agent name: rgb}
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, self._width(), 400),
@@ -218,8 +214,15 @@ class SettingsWindow:
         self.model_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
         for view in (self.model_label, self.model_popup, self.model_hint):
             self.view.addSubview_(view)
+        self.explain_label = _label("Explain model:")
+        self.explain_label.setAlignment_(NSTextAlignmentRight)
+        self.explain_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, MODEL_W, 25), False)
+        self._on(self.explain_popup, self._pick_explain_model)
+        self.explain_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
+        for view in (self.explain_label, self.explain_popup, self.explain_hint):
+            self.view.addSubview_(view)
         self.options = {}  # config key -> (label, pop-up, values)
-        for key, text, choices in OPTIONS + CLAUDE_OPTIONS:
+        for key, text, choices in OPTIONS + EXPLAIN_OPTIONS:
             label = _label(text + ":")
             label.setAlignment_(NSTextAlignmentRight)
             popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 160, 25), False)
@@ -254,13 +257,6 @@ class SettingsWindow:
             self.view.addSubview_(box)
             self.view.addSubview_(hint)
             self.checks[name] = (box, hint)
-        self.account_label = _label("Account:")
-        self.account_label.setAlignment_(NSTextAlignmentRight)
-        self.account_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, CONTROL_W, 25), False)
-        self._on(self.account_popup, self._pick_account)
-        self.claude_hint = _label("", 11, NSColor.secondaryLabelColor(), wrap=True)
-        for view in (self.account_label, self.account_popup, self.claude_hint):
-            self.view.addSubview_(view)
         self.prompt_button = self._button("Prompts…", lambda: self.actions.show_prompt(None))
         self.close_button = self._button("Close", self.close)
 
@@ -401,9 +397,9 @@ class SettingsWindow:
             hint(label, CONTROL_X + 20, CONTROL_W - 20)
             y += 10
         heading("Explanations")
-        popups([(self.options[key][0], self.options[key][1], 160) for key, _, _ in CLAUDE_OPTIONS]
-               + [(self.account_label, self.account_popup, CONTROL_W + 3)])
-        hint(self.claude_hint, CONTROL_X, CONTROL_W)
+        popups([(self.explain_label, self.explain_popup, MODEL_W)]
+               + [(self.options[key][0], self.options[key][1], 160) for key, _, _ in EXPLAIN_OPTIONS])
+        hint(self.explain_hint, CONTROL_X, CONTROL_W)
         y += 10
 
         y += 10
@@ -439,14 +435,12 @@ class SettingsWindow:
 
     # showing the config
 
-    def update(self, config, repos, month_spent, budget_share=None, models=(None, []), accounts=(), colors=None):
+    def update(self, config, repos, month_spent, budget_share=None, models=(None, []), colors=None):
         """repos: [(owner/repo, status line, LED image, admins comma-separated)]. budget_share: (percentage, rgb) of the budget used.
         models: (the model Copilot uses by default or None, the models it offers).
-        accounts: the Claude logins, [(config folder or None for the default, label)].
         colors: the checks' colours in the review window, {agent name: rgb}."""
         self.colors = colors or {}
         self.config, self.month_spent, self.budget_share, self.models = config, month_spent, budget_share, models
-        self.accounts = list(accounts)
         if repos != self.repos:
             self.repos = repos
             self._fill_repos()
@@ -511,47 +505,41 @@ class SettingsWindow:
         for name, (box, _) in self.checks.items():
             box.setState_(int(automation[name]))
         self.checks["push"][0].setEnabled_(automation["explain"] and automation["recheck"])
-        self._fill_accounts()
         self.repo_error_label.setStringValue_(self.repo_error or "")
         self._layout()
 
     def _fill_models(self):
+        self._fill_model_popup(self.model_popup, "copilot_model")
+        self.model_hint.setStringValue_(
+            "Used by the reviews and re-checks that start from now on, for the orchestrator and its agents. Copilot "
+            "default: the model set in Copilot CLI (/model). Long context is priced higher on the models that have it."
+        )
+        self._fill_model_popup(self.explain_popup, "explain_model")
+        self.explain_hint.setStringValue_(
+            "Explain, on a comment in the review window, runs Copilot with these, on AI credits within the monthly "
+            "budget, as reviews do, but without subagents. A different model from the reviews' gives a second "
+            "opinion."
+        )
+
+    def _fill_model_popup(self, popup, name):
+        """The models Copilot offers, in the pop-up of config key name, with the one picked selected."""
         default, models = self.models
-        current = self.config.get("copilot_model")
+        current = self.config.get(name)
         entries = [(None, f"Copilot default ({default})" if default else "Copilot default"),
                    ("auto", "Auto: Copilot picks"), ("-", None)]
         entries += [(model, model) for model in models if model != "auto"]
         if current and current not in [value for value, _ in entries]:
-            entries.append((current, current))  # not offered (any more): keep showing what's saved
+            entries.append((current, f"{current} (not available)"))  # not offered (any more): keep showing it
         values = [value for value, _ in entries]
-        if values != self.model_values:
-            self.model_values = values
-            self.model_popup.removeAllItems()
+        if values != self.model_values.get(name):
+            self.model_values[name] = values
+            popup.removeAllItems()
             for value, title in entries:
                 if value == "-":
-                    self.model_popup.menu().addItem_(NSMenuItem.separatorItem())
+                    popup.menu().addItem_(NSMenuItem.separatorItem())
                 else:
-                    self.model_popup.addItemWithTitle_(title)
-        self.model_popup.selectItemAtIndex_(values.index(current))
-        self.model_hint.setStringValue_(
-            "Used by the reviews that start from now on, for the orchestrator and its agents. Copilot default: the "
-            "model set in Copilot CLI (/model). Long context is priced higher on the models that have it."
-        )
-
-    def _fill_accounts(self):
-        current = self.config.get("claude_account")
-        accounts = self.accounts or [(None, "~/.claude")]
-        if current and current not in [a for a, _ in accounts]:
-            accounts.append((current, f"{current} · not found"))  # gone: keep showing what's saved
-        self.account_values = [a for a, _ in accounts]
-        self.account_popup.removeAllItems()
-        self.account_popup.addItemsWithTitles_([label for _, label in accounts])
-        self.account_popup.selectItemAtIndex_(self.account_values.index(current))
-        self.claude_hint.setStringValue_(
-            "Explain, on a comment in the review window, runs Claude Code on this login's subscription, not on AI "
-            "credits. To add a login, sign in once with CLAUDE_CONFIG_DIR=~/.claude-<name> claude. The models all "
-            "have a 1M context; a smaller one sums up sooner."
-        )
+                    popup.addItemWithTitle_(title)
+        popup.selectItemAtIndex_(values.index(current))
 
     # actions
 
@@ -618,8 +606,9 @@ class SettingsWindow:
         self.actions.set_review_option(key, values[popup.indexOfSelectedItem()])
         self._refresh()
 
-    def _pick_account(self):
-        self.actions.set_claude_account(self.account_values[self.account_popup.indexOfSelectedItem()])
+    def _pick_explain_model(self):
+        self.actions.set_model(self.model_values["explain_model"][self.explain_popup.indexOfSelectedItem()],
+                               "explain_model")
         self._refresh()
 
     def _pick_color(self, name):
@@ -627,7 +616,7 @@ class SettingsWindow:
         self.actions.set_agent_color(name, (rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent()))
 
     def _pick_model(self):
-        self.actions.set_model(self.model_values[self.model_popup.indexOfSelectedItem()])
+        self.actions.set_model(self.model_values["copilot_model"][self.model_popup.indexOfSelectedItem()])
         self._refresh()
 
     def _toggle_agent(self, name):

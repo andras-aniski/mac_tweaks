@@ -1,15 +1,15 @@
-"""Claude's verdict on a comment, and the re-check by Copilot's verifier that keeps, corrects or drops it."""
+"""The explainer's verdict on a comment, and the re-check by Copilot's verifier that keeps, corrects or drops it."""
 import json
 import os
 
 import pytest
 
-import claude_explain
 import copilot_review
+import explainer
 import flow
 import history
 import pr_reviewer as m
-from conftest import NOW, key, load, make_pr
+from conftest import NOW, key, load, make_pr, write_explanation
 
 COMMENTS = [
     {"severity": "MUST-FIX", "title": "Sale price 0", "path": "a.ts", "line": 1, "body": "Use ??.", "source": "code",
@@ -29,7 +29,7 @@ class FakeProc:
 
 @pytest.fixture
 def review(app, monkeypatch):
-    """A finished review of acme/web#1 with two comments, the first one explained by Claude as incorrect; Claude,
+    """A finished review of acme/web#1 with two comments, the first one explained as incorrect; the explainer,
     Copilot and the checkout stubbed. Returns the re-checks started: (comment id, concerns, options)."""
     load(app, make_pr(1, ready_h=5))
     app.state["reviews"][key(1)] = {"status": "done", "session": "s", "head": "abc", "started": NOW, "comments": 2,
@@ -38,9 +38,9 @@ def review(app, monkeypatch):
     os.makedirs(workdir)
     with open(os.path.join(workdir, "result.json"), "w") as f:
         json.dump({"summary": "S", "comments": COMMENTS}, f)
-    monkeypatch.setattr(claude_explain, "acquire_checkout", lambda *args: None)
-    monkeypatch.setattr(claude_explain, "release_checkout", lambda *args, **kwargs: None)
-    monkeypatch.setattr(claude_explain, "start", lambda *args, **kwargs: FakeProc(4242))
+    monkeypatch.setattr(explainer, "acquire_checkout", lambda *args: None)
+    monkeypatch.setattr(explainer, "release_checkout", lambda *args, **kwargs: None)
+    monkeypatch.setattr(explainer, "start", lambda *args, **kwargs: FakeProc(4242))
     started = []
 
     def start_recheck(key, workdir, cid, session_id, comment, concerns, **options):
@@ -53,9 +53,8 @@ def review(app, monkeypatch):
     monkeypatch.setattr(copilot_review, "credits_so_far", lambda session: None)
     comment = comment_of(app)
     app.explain(key(1), "s", comment)
-    write(claude_explain.output_path(workdir, "0"), {
-        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
-        "result": "**What's wrong**: nothing: salePrice is never 0 (types.ts:8).\n\nVerdict: incorrect"})
+    write_explanation(workdir, "0",
+                      "**What's wrong**: nothing: salePrice is never 0 (types.ts:8).\n\nVerdict: incorrect")
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
     return started
@@ -89,14 +88,14 @@ def test_the_explanation_says_whether_the_comment_is_right(app, review):
     info = app.explanation(key(1), "s", comment_of(app))
     assert info["verdict"] == "incorrect"
     assert info["text"] == "**What's wrong**: nothing: salePrice is never 0 (types.ts:8)."  # without the verdict line
-    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect"], "you", "Re-check with Copilot")
+    assert where(app, comment_of(app)) == (["Copilot", "Explainer: incorrect"], "you", "Re-check with Copilot")
 
 
 def test_split_verdict():
-    assert claude_explain.split_verdict("Text.\n\nVerdict: correct") == ("Text.", "correct")
-    assert claude_explain.split_verdict("Text.\n**Verdict:** Partly correct.") == ("Text.", "partly")
-    assert claude_explain.split_verdict("Text.\nVerdict: incorrect: the fix breaks X") == ("Text.", "incorrect")
-    assert claude_explain.split_verdict("No verdict, the verdict is in the text.") == (
+    assert explainer.split_verdict("Text.\n\nVerdict: correct") == ("Text.", "correct")
+    assert explainer.split_verdict("Text.\n**Verdict:** Partly correct.") == ("Text.", "partly")
+    assert explainer.split_verdict("Text.\nVerdict: incorrect: the fix breaks X") == ("Text.", "incorrect")
+    assert explainer.split_verdict("No verdict, the verdict is in the text.") == (
         "No verdict, the verdict is in the text.", None)
 
 
@@ -121,8 +120,8 @@ def test_a_recheck_that_drops_the_comment(app, review):
     event, = [e for e in history.load(m.history_path()) if e["event"] == "recheck"]
     assert (event["outcome"], event["credits"], event["agents"]) == ("dropped", 2.5, [["Verification", 2.5]])
     month = history.spending(history.load(m.history_path()))[2]
-    assert month[1] == 2.5 and month[2] == 0  # its credits count, but it isn't a review
-    assert where(app, comment, gone=True) == (["Copilot", "Claude: incorrect", "Copilot dropped it"], "done", None)
+    assert month[1] == 5.0 and month[2] == 0  # its credits and the explanation's count, but neither is a review
+    assert where(app, comment, gone=True) == (["Copilot", "Explainer: incorrect", "Copilot dropped it"], "done", None)
 
 
 PARTLY = ("**Concern:** Removing the fallback already fails a test, so the claim is wrong.\n\n"
@@ -132,12 +131,10 @@ PARTLY = ("**Concern:** Removing the fallback already fails a test, so the claim
 
 
 def explain_partly(app, text=PARTLY):
-    """Explain the first comment again, and have Claude find it partly correct."""
+    """Explain the first comment again, and have the explainer find it partly correct."""
     comment = comment_of(app)
     app.explain(key(1), "s", comment)
-    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
-        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
-        "result": text})
+    write_explanation(m.review_dir(key(1)), "0", text)
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
     return comment
@@ -190,22 +187,22 @@ def test_the_explanation_gives_the_comment_as_claude_would_post_it(app, review):
 
 def test_split_correction():
     block = "<corrected-comment>\n**Level:** SHOULD-FIX\n**Title:** T\n\nB\n\nC\n</corrected-comment>"
-    assert claude_explain.split_correction(f"Before.\n\n{block}\n\nAfter.") == (
+    assert explainer.split_correction(f"Before.\n\n{block}\n\nAfter.") == (
         {"severity": "SHOULD-FIX", "title": "T", "body": "B\n\nC"}, "Before.\n\nAfter.")
-    assert claude_explain.split_correction("No version.") == (None, "No version.")
+    assert explainer.split_correction("No version.") == (None, "No version.")
     for broken in ("<corrected-comment>\nJust text.\n</corrected-comment>", "<corrected-comment>\nLevel: NIT\nTitle: T\n\nB"):
-        assert claude_explain.split_correction(broken) == (None, broken)  # stays in the text, to read
+        assert explainer.split_correction(broken) == (None, broken)  # stays in the text, to read
 
 
 def explain_again_prompt(app, monkeypatch, comment):
-    """The prompt Claude gets when the comment is explained again."""
+    """The prompt the explainer gets when the comment is explained again."""
     prompts = []
 
-    def start(key, workdir, cid, comment, sources=None, rechecked=None, **options):
-        prompts.append(claude_explain.explain_prompt(key, comment, sources, rechecked))
+    def start(key, workdir, cid, session_id, comment, sources=None, rechecked=None, **options):
+        prompts.append(explainer.explain_prompt(key, comment, sources, rechecked))
         return FakeProc(4242)
 
-    monkeypatch.setattr(claude_explain, "start", start)
+    monkeypatch.setattr(explainer, "start", start)
     app.explain(key(1), "s", comment)
     return prompts[0]
 
@@ -268,15 +265,15 @@ def test_a_recheck_that_corrects_the_comment(app, review):
     assert (corrected["severity"], corrected["body"]) == ("NITPICK", "Better as `??`.")
     assert corrected["verification"]["verdict"] == "corrected"
     info = app.explanation(key(1), "s", corrected)
-    assert info["stale"]  # Claude explained the old text: it explains the new one next
-    assert where(app, corrected) == (["Copilot", "Claude: incorrect", "Copilot corrected it"], "you", "Explain again")
+    assert info["stale"]  # the explainer explained the old text: it explains the new one next
+    assert where(app, corrected) == (["Copilot", "Explainer: incorrect", "Copilot corrected it"], "you", "Explain again")
 
 
 def test_a_recheck_that_keeps_the_comment(app, review):
     app.recheck(key(1), "s", comment_of(app))
     finish(app, {"verdict": "confirmed", "reason": "salePrice can be 0: see the coupon import."})
-    # Claude answers Copilot's reason next
-    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect", "Copilot kept it"], "you", "Explain again")
+    # the explainer answers Copilot's reason next
+    assert where(app, comment_of(app)) == (["Copilot", "Explainer: incorrect", "Copilot kept it"], "you", "Explain again")
 
 
 def test_the_open_window_gets_the_verdict(app, review):
@@ -361,7 +358,7 @@ def test_the_recheck_prompt_has_the_comment_and_the_concerns():
 
 def test_an_explanation_without_a_verdict_is_marked_grey(app, review):
     info = dict(app.explanation(key(1), "s", comment_of(app)), verdict=None, steps=[])  # e.g. before verdicts
-    assert [label for label, tone in flow.trail(info)] == ["Copilot", "Claude: no verdict"]
+    assert [label for label, tone in flow.trail(info)] == ["Copilot", "Explainer: no verdict"]
     assert flow.trail(info)[1][1] == "gray"
     assert flow.state(info)["kind"] == "you" and flow.state(info)["title"] == "Explain again"
 
@@ -426,7 +423,7 @@ def test_the_prompts_ask_for_facts_not_overstatement():
             assert "**Facts only.**" in f.read(), agent
     with open(os.path.join(copilot_review.COPILOT_DIR, ".github", "agents", "prr-verify.agent.md")) as f:
         assert "**Is it overstated?**" in f.read()
-    with open(claude_explain.PROMPT_PATH) as f:
+    with open(explainer.PROMPT_PATH) as f:
         assert "overstated" in f.read()
 
 
@@ -455,10 +452,10 @@ def test_explain_all_explains_only_what_has_no_current_explanation():
 
 def test_the_concern_comes_first_in_the_colour_of_the_verdict():
     text = "**Concern:** It overstates the overlap.\n\n**What's wrong**: the spec loads no CSS.\n\nVerdict: partly correct"
-    text, verdict = claude_explain.split_verdict(text)
-    concern, rest = claude_explain.split_concern(text)
+    text, verdict = explainer.split_verdict(text)
+    concern, rest = explainer.split_concern(text)
     assert (verdict, concern, rest) == ("partly", "It overstates the overlap.", "**What's wrong**: the spec loads no CSS.")
-    assert claude_explain.split_concern("**What's wrong**: nothing.") == (None, "**What's wrong**: nothing.")
+    assert explainer.split_concern("**What's wrong**: nothing.") == (None, "**What's wrong**: nothing.")
     info = {"status": "done", "stale": False, "verdict": "partly", "concern": concern}
     assert m.ReviewWindow._concern(info) == ("It overstates the overlap.", m.AMBER)
     assert m.ReviewWindow._concern(dict(info, verdict="incorrect"))[1] == m.RED
@@ -522,14 +519,14 @@ def test_a_past_review_says_what_became_of_it():
     assert window._subtitle() == "by ann · approved · 1.5 AI credits in total"
 
 
-# where a comment is in the loop: Claude explains, Copilot re-checks, until both agree
+# where a comment is in the loop: the explainer explains, Copilot re-checks, until both agree
 
 def test_the_loop_goes_round_until_both_agree(app, review):
-    assert where(app, comment_of(app)) == (["Copilot", "Claude: incorrect"], "you", "Re-check with Copilot")
+    assert where(app, comment_of(app)) == (["Copilot", "Explainer: incorrect"], "you", "Re-check with Copilot")
     app.recheck(key(1), "s", comment_of(app))
     finish(app, {"verdict": "confirmed", "reason": "salePrice can be 0: see the coupon import."})
-    explain_partly(app)  # Claude answers Copilot's reason, and still finds it overstated
-    trail = ["Copilot", "Claude: incorrect", "Copilot kept it", "Claude: partly correct"]
+    explain_partly(app)  # the explainer answers Copilot's reason, and still finds it overstated
+    trail = ["Copilot", "Explainer: incorrect", "Copilot kept it", "Explainer: partly correct"]
     assert where(app, comment_of(app)) == (trail, "you", "Re-check with Copilot (round 2)")
     app.recheck(key(1), "s", comment_of(app))
     assert where(app, comment_of(app))[1] == "busy"
@@ -538,7 +535,7 @@ def test_the_loop_goes_round_until_both_agree(app, review):
     trail.append("Copilot corrected it")
     assert where(app, comment_of(app)) == (trail, "you", "Explain again")
     explain_partly(app, "**What's wrong**: the guard has no test.\n\nVerdict: correct")
-    assert where(app, comment_of(app)) == (trail + ["Claude agrees"], "done", None)
+    assert where(app, comment_of(app)) == (trail + ["Explainer agrees"], "done", None)
     info = app.explanation(key(1), "s", comment_of(app))
     assert flow.state(info)["text"] == "both agree"
 
@@ -546,15 +543,15 @@ def test_the_loop_goes_round_until_both_agree(app, review):
 def test_an_edit_is_a_step_of_mine(app, review):
     result = copilot_review.read_result(m.review_dir(key(1)))
     app._save_edits(key(1), "s", result)  # nothing changed: no step
-    assert [s["who"] for s in app.state["reviews"][key(1)]["steps"]["0"]] == ["claude"]
+    assert [s["who"] for s in app.state["reviews"][key(1)]["steps"]["0"]] == ["explainer"]
     edited = next(c for c in result["comments"] if c["id"] == 0)
     edited.update(body="Use `??` here.", edited=True)
     app._save_edits(key(1), "s", result)
-    assert where(app, edited) == (["Copilot", "Claude: incorrect", "you edited it"], "you", "Explain again")
+    assert where(app, edited) == (["Copilot", "Explainer: incorrect", "you edited it"], "you", "Explain again")
     assert flow.state(app.explanation(key(1), "s", edited))["text"] == "edited since the explanation"
     explain_partly(app, "**What's wrong**: nothing now.\n\nVerdict: correct")
     assert flow.state(app.explanation(key(1), "s", comment_of(app)), edited=True)["text"] == \
-        "Claude agrees with your edit"
+        "Explainer agrees with your edit"
 
 
 def test_a_comment_edited_before_its_first_explanation():
@@ -568,14 +565,14 @@ def test_steps_of_a_review_from_before_they_were_kept_come_from_its_last_explana
     kept_then_explained = {"status": "done", "verdict": "partly", "finished": 30,
                            "recheck": {"status": "done", "outcome": "kept", "finished": 20}}
     assert [label for label, _ in flow.trail(kept_then_explained)] == [
-        "Copilot", "Copilot kept it", "Claude: partly correct"]
+        "Copilot", "Copilot kept it", "Explainer: partly correct"]
     assert flow.state(kept_then_explained)["action"] == "recheck"
     explained_then_kept = dict(kept_then_explained, finished=10)
-    assert flow.state(explained_then_kept)["title"] == "Explain again"  # Claude answers Copilot next
+    assert flow.state(explained_then_kept)["title"] == "Explain again"  # the explainer answers Copilot next
 
 
 def test_a_failed_recheck_is_tried_again():
-    info = {"status": "done", "verdict": "incorrect", "finished": 10, "steps": [{"who": "claude", "verdict": "incorrect"}],
+    info = {"status": "done", "verdict": "incorrect", "finished": 10, "steps": [{"who": "explainer", "verdict": "incorrect"}],
             "recheck": {"status": "failed", "error": "No verdict.", "finished": 20}}
     st = flow.state(info)
     assert (st["kind"], st["text"], st["title"]) == ("you", "the re-check failed", "Re-check with Copilot")
@@ -587,21 +584,21 @@ def test_a_failed_explanation_is_tried_again():
 
 
 def test_a_past_review_shows_the_loop_without_a_next_step():
-    info = {"status": "done", "verdict": "partly", "steps": [{"who": "claude", "verdict": "partly"}]}
+    info = {"status": "done", "verdict": "partly", "steps": [{"who": "explainer", "verdict": "partly"}]}
     assert flow.state(info, past=True)["action"] is None
     assert flow.state(dict(info, verdict="correct"), past=True)["text"] == "both agree"
     assert flow.state({"status": None}, past=True)["kind"] is None
 
 
 def test_a_long_loop_keeps_the_first_and_latest_steps():
-    rounds = [{"who": "claude", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 5
+    rounds = [{"who": "explainer", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 5
     labels = [label for label, _ in flow.trail({"steps": rounds})]
     assert len(labels) == flow.LONG and labels[:2] == ["Copilot", "…"]
     assert labels[-1] == "Copilot kept it"
 
 
 def test_a_row_shows_only_the_latest_step():
-    rounds = [{"who": "claude", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 3
+    rounds = [{"who": "explainer", "verdict": "partly"}, {"who": "copilot", "outcome": "kept"}] * 3
     assert flow.trail({"steps": rounds}, latest=True) == [("Copilot kept it", "plain")]
     assert flow.trail({"status": None}, latest=True) == []  # just written: nothing after Copilot yet
     assert flow.trail({"status": None}, edited=True, latest=True) == [("you edited it", "plain")]
@@ -632,38 +629,46 @@ def test_explain_again_waits_for_copilots_verdict():
 def test_each_state_says_whats_going_on_and_what_to_do():
     busy = flow.state({"status": "done", "verdict": "partly", "recheck": {"status": "running"}})
     assert (busy["kind"], busy["action"]) == ("busy", None) and busy["why"].startswith("Copilot is checking")
-    assert flow.state({"status": "running"})["why"].startswith("Claude is reading")
-    mine = flow.state({"status": "done", "verdict": "partly", "steps": [{"who": "claude", "verdict": "partly"}]})
-    assert mine["why"] == ("Claude disagrees with the comment: have Copilot check Claude's concerns. "
+    assert flow.state({"status": "running"})["why"].startswith("The explainer is reading")
+    mine = flow.state({"status": "done", "verdict": "partly", "steps": [{"who": "explainer", "verdict": "partly"}]})
+    assert mine["why"] == ("The explainer disagrees with the comment: have Copilot check its concerns. "
                            "Click Re-check with Copilot.")
-    agreed = flow.state({"status": "done", "verdict": "correct", "steps": [{"who": "claude", "verdict": "correct"}]})
+    agreed = flow.state({"status": "done", "verdict": "correct", "steps": [{"who": "explainer", "verdict": "correct"}]})
     assert agreed["why"].endswith("Nothing left to do.")
+
+
+def test_steps_from_when_claude_code_explained_read_as_the_explainers():
+    """A past review keeps its steps as they were taken."""
+    info = {"status": "done", "verdict": "correct", "steps": [
+        {"who": "claude", "verdict": "partly"}, {"who": "copilot", "outcome": "corrected"},
+        {"who": "claude", "verdict": "correct"}]}
+    assert [label for label, _ in flow.trail(info)] == [
+        "Copilot", "Explainer: partly correct", "Copilot corrected it", "Explainer agrees"]
+    assert flow.state(info)["text"] == "both agree"
 
 
 def test_an_edit_after_a_failed_recheck_asks_for_an_explanation_first():
     """A re-check needs a current explanation: Re-check with Copilot would be refused."""
     info = {"status": "done", "verdict": "incorrect", "finished": 10, "stale": True,
-            "steps": [{"who": "claude", "verdict": "incorrect"}, {"who": "you"}],
+            "steps": [{"who": "explainer", "verdict": "incorrect"}, {"who": "you"}],
             "recheck": {"status": "failed", "finished": 20}}
     st = flow.state(info)
     assert (st["action"], st["text"]) == ("explain", "edited since the explanation")
 
 
-def test_an_edit_while_claude_explains_comes_after_its_verdict(app, review):
-    """Claude explained the text from before the edit: its verdict goes before the edit in the trail."""
+def test_an_edit_while_it_is_explained_comes_after_its_verdict(app, review):
+    """the explainer explained the text from before the edit: its verdict goes before the edit in the trail."""
     explain_again = comment_of(app)
     app.explain(key(1), "s", explain_again)
     result = copilot_review.read_result(m.review_dir(key(1)))
     edited = next(c for c in result["comments"] if c["id"] == 0)
     edited.update(body="Use `??` here.", edited=True)
-    app._save_edits(key(1), "s", result)  # while Claude explains
-    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
-        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
-        "result": "**What's wrong**: nothing.\n\nVerdict: correct"})
+    app._save_edits(key(1), "s", result)  # while the explainer explains
+    write_explanation(m.review_dir(key(1)), "0", "**What's wrong**: nothing.\n\nVerdict: correct")
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
     trail, kind, title = where(app, edited)
-    assert trail == ["Copilot", "Claude: incorrect", "Claude agrees", "you edited it"]
+    assert trail == ["Copilot", "Explainer: incorrect", "Explainer agrees", "you edited it"]
     assert (kind, title) == ("you", "Explain again")
 
 
@@ -673,11 +678,11 @@ def test_edits_in_a_row_are_one_step(app, review):
     for body in ("Use `??` here.", "Use `??` instead of `||`."):
         edited.update(body=body, edited=True)
         app._save_edits(key(1), "s", result)
-    assert where(app, edited)[0] == ["Copilot", "Claude: incorrect", "you edited it"]
+    assert where(app, edited)[0] == ["Copilot", "Explainer: incorrect", "you edited it"]
 
 
 def test_the_pane_isnt_redrawn_under_a_selection():
-    """Every second while Claude or Copilot works: not while I'm selecting text in the pane, which it would clear."""
+    """Every second while the explainer or Copilot works: not while I'm selecting text in the pane, which it would clear."""
     from types import SimpleNamespace
 
     class Label:
@@ -700,7 +705,7 @@ def test_the_pane_isnt_redrawn_under_a_selection():
 
 
 def test_an_edit_before_explaining_again_isnt_merged_with_one_made_during_it(app, review, monkeypatch):
-    """Claude explained the first edit: the second one, made while it worked, is a step of its own after it."""
+    """the explainer explained the first edit: the second one, made while it worked, is a step of its own after it."""
     clock = iter(range(1000, 2000, 10))
     monkeypatch.setattr(m.time, "time", lambda: next(clock))
     result = copilot_review.read_result(m.review_dir(key(1)))
@@ -709,13 +714,11 @@ def test_an_edit_before_explaining_again_isnt_merged_with_one_made_during_it(app
     app._save_edits(key(1), "s", result)
     app.explain(key(1), "s", edited)
     edited.update(body="Use `??` instead of `||`.")
-    app._save_edits(key(1), "s", result)  # while Claude explains the first edit
-    write(claude_explain.output_path(m.review_dir(key(1)), "0"), {
-        "type": "result", "subtype": "success", "is_error": False, "duration_ms": 1000, "modelUsage": {},
-        "result": "**What's wrong**: nothing.\n\nVerdict: correct"})
+    app._save_edits(key(1), "s", result)  # while the explainer explains the first edit
+    write_explanation(m.review_dir(key(1)), "0", "**What's wrong**: nothing.\n\nVerdict: correct")
     app.explain_procs[(key(1), "0")].code = 0
     app._check_explains()
-    assert where(app, edited)[0] == ["Copilot", "Claude: incorrect", "you edited it", "Claude agrees", "you edited it"]
+    assert where(app, edited)[0] == ["Copilot", "Explainer: incorrect", "you edited it", "Explainer agrees", "you edited it"]
 
 
 def stub_window(comment, info, editing=None):
@@ -723,7 +726,7 @@ def stub_window(comment, info, editing=None):
     started = []
     window = m.ReviewWindow.__new__(m.ReviewWindow)
     window.__dict__.update(
-        comments=[comment], past=None, explaining=comment, editing=editing or {}, recheck_error=None,
+        comments=[comment], past=None, explaining=comment, editing=editing or {}, step_error=None,
         explanation_changed=lambda: None, pane={"text": None},
         actions={"explanation": lambda c: info, "recheck": lambda c: started.append(c) or None,
                  "explain": started.append})
@@ -743,10 +746,34 @@ def test_no_edit_while_copilot_rechecks_the_comment():
 def test_no_recheck_while_the_comment_is_being_edited():
     comment = {"id": 0, "edited": False}
     info = {"status": "done", "verdict": "partly", "stale": False, "recheck": None,
-            "steps": [{"who": "claude", "verdict": "partly"}]}
+            "steps": [{"who": "explainer", "verdict": "partly"}]}
     window, started = stub_window(comment, info, editing={0: {"body": "draft"}})
     window._step(comment)
-    assert started == [] and window.recheck_error.startswith("Save or cancel your edit")
+    assert started == [] and window.step_error.startswith("Save or cancel your edit")
     window.editing = {}
     window._step(comment)
-    assert started == [comment] and window.recheck_error is None
+    assert started == [comment] and window.step_error is None
+
+
+def test_every_explanation_and_recheck_counts_in_the_reviews_cost(app, review):
+    """Each run costs 2.5 here; the review itself 1.0. Explain again and later rounds replace a comment's latest
+    explanation and re-check, but what they cost stays counted."""
+    app.recheck(key(1), "s", comment_of(app))
+    finish(app, {"verdict": "confirmed", "reason": "It holds."})
+    app.recheck(key(1), "s", explain_partly(app))
+    finish(app, {"verdict": "confirmed", "reason": "Still holds."})
+    job = app.state["reviews"][key(1)]
+    assert app.spending(job) == {"review": 1.0, "explain": [2, 5.0], "recheck": [2, 5.0], "total": 11.0}
+    detail = app._review_detail(job, app.info["acme/web"]["prs"][0], NOW)
+    assert any(text == " · 11.0 AIC" for text, _ in detail)  # the row: the whole cost, not only the review's
+    again = m.PRReviewerApp()  # kept across a restart
+    assert again.spending(again.state["reviews"][key(1)])["total"] == 11.0
+
+
+def test_a_review_from_before_the_tally_counts_its_latest_runs(app, review):
+    app.recheck(key(1), "s", comment_of(app))
+    finish(app, {"verdict": "confirmed", "reason": "It holds."})
+    del app.state["reviews"][key(1)]["spent"]  # as an older version left it
+    app._save_state()
+    again = m.PRReviewerApp()
+    assert again.state["reviews"][key(1)]["spent"] == {"explain": [1, 2.5], "recheck": [1, 2.5]}

@@ -16,7 +16,7 @@ def explained(verdict, recheck=None):
 
 @pytest.fixture
 def make(monkeypatch):
-    """A ReviewWindow on comments 0..n-1; verdicts: comment id -> Claude's verdict, changed by the test."""
+    """A ReviewWindow on comments 0..n-1; verdicts: comment id -> the explainer's verdict, changed by the test."""
     monkeypatch.setattr(m, "NSBeep", lambda: None)
 
     def make_window(n=2, verdicts=None, summary="", rechecks=None):
@@ -24,7 +24,7 @@ def make(monkeypatch):
         rechecks = rechecks if rechecks is not None else {}
         result = {"summary": summary, "summary_edited": False, "rejected": [], "tickets": [], "followups": [],
                   "comments": [dict(COMMENT, id=i, title=f"T{i}") for i in range(n)]}
-        pushes, saves = [], []
+        pushes, saves, spent = [], [], {}
 
         def explanation(c):
             if c["id"] in verdicts:
@@ -36,9 +36,11 @@ def make(monkeypatch):
                                     "push": lambda comments, summary, approve=False: pushes.append(
                                         ([c["id"] for c in comments], summary, approve)),
                                     "approve": lambda: None, "save": saves.append,
-                                    "explanation": explanation, "explain": lambda c: None},
+                                    "explanation": explanation, "explain": lambda c: None,
+                                    "spent": lambda: spent},
                                 summary_new=True)
         window.pushes, window.saves, window.verdicts, window.rechecks = pushes, saves, verdicts, rechecks
+        window.spent = spent  # what the explanations and re-checks cost: the test fills it in
         return window
 
     return make_window
@@ -54,7 +56,7 @@ def test_my_ticks_are_reported_and_put_back_when_the_window_opens_again(make, mo
     window = make(3, {2: "partly"})
     window.actions["hold"] = lambda ticks, hold, drafts: held.append((ticks, hold, drafts))
     tick(window, 0, False)
-    tick(window, 2, True)  # Claude doubts it; I keep it
+    tick(window, 2, True)  # the explainer doubts it; I keep it
     assert held[-1] == ({"0": False, "2": True}, True, {})
     tick(window, 0, True)
     assert held[-1] == ({"0": True, "2": True}, False, {})
@@ -71,7 +73,7 @@ def test_my_ticks_are_reported_and_put_back_when_the_window_opens_again(make, mo
 
 def test_a_comment_only_claude_doubts_doesnt_hold_the_automatic_push(make):
     window = make(2, {1: "partly"})
-    assert window.picked == [True, False] and not window.holds_push()  # not settled yet anyway: Claude disagrees
+    assert window.picked == [True, False] and not window.holds_push()  # not settled yet anyway: the explainer disagrees
     tick(window, 0, False)
     assert window.holds_push()
 
@@ -148,14 +150,14 @@ def test_an_edit_isnt_saved_while_copilot_rechecks_the_comment(make):
     window.rechecks[0] = {"status": "running"}
     window.editors[0]["body"].setString_("New text.")
     window._save(0)
-    assert window.saves == [] and window.comments[0]["body"] == "B" and "re-checking" in window.recheck_error
+    assert window.saves == [] and window.comments[0]["body"] == "B" and "re-checking" in window.step_error
 
 
 def test_my_tick_outlasts_the_next_verdict(make):
     window = make(1, {0: "partly"})
     assert window.picked == [False]
     tick(window, 0, True)  # push it anyway
-    window.verdicts.pop(0)  # Claude explains it again
+    window.verdicts.pop(0)  # the explainer explains it again
     window.explanation_changed()
     window.verdicts[0] = "partly"  # and still finds it partly correct
     window.explanation_changed()
@@ -168,3 +170,13 @@ def test_my_untick_outlasts_a_correct_verdict(make):
     window.verdicts[0] = "correct"
     window.explanation_changed()
     assert window.picked == [False]
+
+
+def test_the_total_counts_the_explanations_and_rechecks(make):
+    window = make()
+    assert " · 1.0 AI credits in total" in window._subtitle()
+    window.spent.update(explain=[3, 1.5], recheck=[2, 4.25])
+    window.explanation_changed()  # one ended
+    assert " · 6.8 AI credits in total" in window.sub.stringValue()
+    table = window._rows().subviews()[-1].textStorage().string()
+    assert "Review\t1.0\nExplanations (3)\t1.5\nRe-checks (2)\t4.2\nTotal\t6.8" in table

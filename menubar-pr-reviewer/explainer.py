@@ -1,91 +1,26 @@
-"""Explanations of review comments, in plain words, by Claude Code running headless on my Claude subscription.
+"""Explanations of review comments, in plain words, by Copilot CLI on the same license and AI credits as the reviews,
+with a model, effort and context of their own.
 
-Each one runs `claude -p` in the review's folder, where it can read the PR's context, the reviewer's transcript and
-a checkout of the PR's head, and nothing else: no shell, no edits, no web. Its answer goes to
-explain/<comment id>.json. Nothing here touches AppKit; the app calls these from worker threads.
+Each one runs Copilot in the review's folder, locked down as reviews are (see copilot_review.launch), where it can
+read the PR's context, the reviewer's transcript and a checkout of the PR's head. It gets no subagents and writes
+nothing: its answer is its last message, in explain/<comment id>/copilot.log. Nothing here touches AppKit; the app
+calls these from worker threads.
 """
-import glob
 import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 
 import copilot_review
 
-TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
-PROMPT_PATH = os.path.join(TOOL_DIR, "claude", "explain-prompt.md")
+PROMPT_PATH = os.path.join(copilot_review.COPILOT_DIR, "explain-prompt.md")
 RECHECK_PART_RE = re.compile(r"\{\{#recheck\}\}\n(.*?)\{\{/recheck\}\}\n", re.DOTALL)  # of the prompt
-DEFAULT_ACCOUNT = "~/.claude"  # where `claude` keeps its login when CLAUDE_CONFIG_DIR isn't set
-
-MODELS = ["default", "fable", "opus", "sonnet", "haiku"]  # aliases for the latest of each; default: Claude Code's
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]  # --effort
-CONTEXTS = ["auto", "500k", "200k"]  # --autocompact: the current models all have 1M; these compact sooner
-TOOLS = "Read,Grep,Glob"  # read-only, and only inside the review folder
 
 _lock = threading.Lock()
 _checkout_users = {}  # workdir -> explanations using its checkout
 _checkout_locks = {}  # workdir -> the lock of its checkout, see _checkout_lock()
-
-
-def find_claude():
-    return shutil.which("claude") or next(
-        (p for p in (os.path.expanduser("~/.local/bin/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude")
-         if os.path.exists(p)), None
-    )
-
-
-def _credential_var(name):
-    """A variable that would run Claude on another login, a key, a token or another provider than the picked
-    account: ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_OAUTH_TOKEN…"""
-    return (name.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))
-            or name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"))
-
-
-def environment(account=None):
-    """account: a Claude config folder (CLAUDE_CONFIG_DIR), None for the default one."""
-    env = {k: v for k, v in os.environ.items() if not _credential_var(k)}
-    if account:
-        env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(account)
-    return env
-
-
-def accounts():
-    """The Claude logins to pick from: [(config folder or None for the default, label)], the label saying who is
-    signed in there and on which plan. Another login is a folder ~/.claude-<name>, made by signing in with
-    CLAUDE_CONFIG_DIR=~/.claude-<name> claude."""
-    home = os.path.expanduser("~")
-    found = [None] + sorted("~/" + os.path.basename(p) for p in glob.glob(os.path.join(home, ".claude-*"))
-                            if os.path.isdir(p))
-    return [(account, f"{account or DEFAULT_ACCOUNT} · {status_text(account_status(account))}") for account in found]
-
-
-def account_status(account=None):
-    """{"email", "plan"} of the login, {} when nobody is signed in there, None if it can't be told."""
-    claude = find_claude()
-    if not claude:
-        return None
-    try:
-        out = subprocess.run([claude, "auth", "status", "--json"], capture_output=True, text=True, timeout=20,
-                             env=environment(account), stdin=subprocess.DEVNULL)
-        status = json.loads(out.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    if not status.get("loggedIn"):
-        return {}
-    plan = status.get("subscriptionType") or ("API key" if status.get("authMethod") != "claude.ai" else "")
-    return {"email": status.get("email") or "", "plan": plan}
-
-
-def status_text(status):
-    if status is None:
-        return "can't tell who's signed in"
-    if not status:
-        return "not signed in"
-    plan = status["plan"]
-    return status["email"] + (f" ({plan.title() if plan.islower() else plan})" if plan else "")
 
 
 def comment_hash(comment):
@@ -121,8 +56,9 @@ def explain_prompt(key, comment, sources=None, rechecked=None):
     return prompt
 
 
-def output_path(workdir, cid):
-    return os.path.join(workdir, "explain", f"{cid}.json")
+def explain_dir(workdir, cid):
+    """Where an explanation's run keeps its log, usage and transcript."""
+    return os.path.join(workdir, "explain", str(cid))
 
 
 # --- The checkout ---------------------------------------------------------------
@@ -201,82 +137,35 @@ def remove_unused_checkout(workdir):
             copilot_review.remove_checkout(workdir)
 
 
-# --- Running Claude ---------------------------------------------------------------
+# --- Running Copilot ---------------------------------------------------------------
 
-def start(key, workdir, cid, comment, model="default", effort="medium", context="auto", account=None, sources=None,
+def start(key, workdir, cid, session_id, comment, model=None, effort=None, context=None, sources=None,
           rechecked=None):
-    """Start Claude in the background; returns the Popen. Its answer goes to output_path(workdir, cid).
-    rechecked: see explain_prompt."""
-    claude = find_claude()
-    if not claude:
-        raise RuntimeError("Claude Code not found. Install it from https://claude.com/claude-code, then sign in "
-                           "by running `claude`.")
-    folder = os.path.join(workdir, "explain")
-    if os.path.islink(folder):  # a run in the review folder may have left one, for the app to write through
-        os.remove(folder)
-    os.makedirs(folder, exist_ok=True)
-    out = output_path(workdir, cid)
-    copilot_review.remove_planted(workdir)  # Claude would load a CLAUDE.md a run left there
-    cmd = [
-        claude, "-p", explain_prompt(key, comment, sources, rechecked),
-        "--output-format", "json",
-        "--tools", TOOLS,
-        # no hooks, settings, MCP servers, skills or saved session: only the files in the review folder
-        "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
-        "--effort", effort,
-    ]
-    if model != "default":
-        cmd += ["--model", model]
-    if context != "auto":
-        cmd += ["--autocompact", context]
-    # The review folder is the working directory, not the checkout, so the PR's own CLAUDE.md, settings and hooks
-    # aren't loaded. Claude gets its own copies of the files; the app closes its own.
-    # an earlier answer goes: this one replaces it
-    with copilot_review.open_new(out) as stdout, copilot_review.open_new(out.replace(".json", ".log")) as stderr:
-        return subprocess.Popen(cmd, cwd=workdir, env=environment(account), stdin=subprocess.DEVNULL,
-                                stdout=stdout, stderr=stderr, start_new_session=True)
-
-
-def model_name(model_id):
-    """claude-sonnet-5-5 -> Sonnet 5.5"""
-    parts = model_id.removeprefix("claude-").split("-")
-    words = [p for p in parts if not p.isdigit()]
-    version = ".".join(p for p in parts if p.isdigit())
-    return " ".join(w.title() for w in words) + (f" {version}" if version else "")
+    """Start Copilot in the background; returns the Popen. Its answer goes to explain_dir()'s copilot.log.
+    model, effort, context: None for Copilot's own setting. rechecked: see explain_prompt."""
+    files = explain_dir(workdir, cid)
+    if os.path.islink(os.path.dirname(files)):  # left by a run in the folder: removed, not deleted through
+        os.remove(os.path.dirname(files))
+    copilot_review.remove(files)  # an earlier explanation's: this one replaces it
+    return copilot_review.launch(explain_prompt(key, comment, sources, rechecked), workdir, files, session_id,
+                                 f"Explain {key}", None, model, effort, context, agents=False)
 
 
 def read(workdir, cid):
-    """The finished explanation: {"text", "verdict", "concern", "correction": see split_correction, "model",
-    "seconds"}; raises RuntimeError with why there's none."""
-    out = output_path(workdir, cid)
-    try:
-        with open(out, errors="replace") as f:  # cut off in a character when Claude was killed mid-write
-            raw = f.read()
-    except FileNotFoundError:
-        raise RuntimeError("Claude's answer is gone.") from None
-    try:
-        result = json.loads(raw)
-        if not isinstance(result, dict):
-            raise ValueError("not a JSON object")
-    except ValueError:
-        log = ""
-        try:
-            with open(out.replace(".json", ".log")) as f:
-                log = f.read().strip()
-        except OSError:
-            pass
-        said = (log or raw).strip()[-400:]
-        raise RuntimeError(f"Claude stopped without an answer{': ' + said if said else '.'}") from None
-    text = str(result.get("result") or "").strip()
-    if result.get("is_error") or result.get("subtype") != "success" or not text:
-        raise RuntimeError(text or f'Claude stopped: {result.get("subtype") or "no answer"}')
+    """The finished explanation: {"text", "verdict", "concern", "correction": see split_correction, "model": the
+    model id that wrote it, or ""}; raises RuntimeError with why there's none."""
+    files = explain_dir(workdir, cid)
+    if not os.path.isdir(files):
+        raise RuntimeError("The explanation is gone.")
+    found = copilot_review.final_message(files)
+    if not found:
+        error, _ = copilot_review.why_no_result(files)
+        raise RuntimeError(f"Copilot stopped without an answer{': ' + error if error else '.'}")
+    text, model = found
     text, verdict = split_verdict(text)
     correction, text = split_correction(text)  # first: what it quotes isn't the explanation's concern
     concern, text = split_concern(text)
-    usage = result.get("modelUsage") or {}
-    main = max(usage, key=lambda m: usage[m].get("outputTokens", 0), default=None)
-    return {"text": text, "verdict": verdict, "concern": concern, "correction": correction,
-            "model": model_name(main) if main else "", "seconds": (result.get("duration_ms") or 0) / 1000}
+    return {"text": text, "verdict": verdict, "concern": concern, "correction": correction, "model": model or ""}
 
 
 CORRECTION_RE = re.compile(r"\s*<corrected-comment>\s*(.*?)\s*</corrected-comment>\s*", re.DOTALL)
@@ -285,8 +174,8 @@ CORRECTION_PARTS_RE = re.compile(r"[*_]*level[*_]*\s*:\s*[*_]*\s*([^\n]+)\n\s*[*
 
 
 def split_correction(text):
-    """(the comment as Claude would post it instead, {"severity", "title", "body"}, or None; the explanation without
-    it). One it wrote in another form stays in the text, to read."""
+    """(the comment as the explainer would post it instead, {"severity", "title", "body"}, or None; the explanation
+    without it). One it wrote in another form stays in the text, to read."""
     match = CORRECTION_RE.search(text)
     parts = CORRECTION_PARTS_RE.fullmatch(match.group(1)) if match else None
     if not parts:
